@@ -18,6 +18,7 @@
 #include "nvn/shader_cache.h"
 
 extern const char *som_data_dir(void);
+void exefs_patches_apply(const NsoModule *m); /* exefs_patches.c */
 #ifdef SOM_DSMOD
 int dsmod_apply_plan(const NsoModule *mods, int nmods, uint64_t mailbox_hint);
 void dsmod_start(void);
@@ -116,6 +117,7 @@ int spike_start(const char *exefs) {
             if (nso_peek_size(path, &sz) != 0) continue;
         }
         if (nso_load(path, kOrder[i], base, &mods[nmods]) != 0) return -1;
+        exefs_patches_apply(&mods[nmods]); /* IPS patches (exefs_patches.c): before svc/tpidr rewriting and hooks */
         som_register_module(kOrder[i], base, sz);
         base += sz;
         nmods++;

@@ -661,8 +661,10 @@ void Host::layout(std::vector<Op> &out) {
             }
         }
     }
-    // scroll bars
+    // scroll bars: a region hidden by its show_bind (a list on another tab of the same page) draws no bar either,
+    // as scroll_at already skips it for touch
     for (auto &s : pg->scrolls) {
+        if (!s.show_bind.empty() && num(s.show_bind) == 0) continue;
         int total = scroll_content_height(s);
         if (s.bar == 0 || total <= s.rect[3] || s.rect[3] <= 0) continue;
         Op tr;

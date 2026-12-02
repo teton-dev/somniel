@@ -545,6 +545,7 @@ enum {
 };
 
 static SDL_Gamepad *g_pads[4];
+static bool pad_has_rumble(SDL_Gamepad *p); /* rumble section below */
 static uint64_t g_key_buttons; /* from the keyboard fallback */
 /* adb input keyevent sends down and up together: hold every key at least 100 ms so the game's polling sees it */
 static uint64_t g_key_release;
@@ -558,7 +559,8 @@ static void input_event(const SDL_Event *e) {
                 g_pads[i] = p;
                 break;
             }
-        som_log("input: gamepad added: %s", p ? SDL_GetGamepadName(p) : SDL_GetError());
+        som_log("input: gamepad added: %s (rumble %s)", p ? SDL_GetGamepadName(p) : SDL_GetError(),
+                p && pad_has_rumble(p) ? "yes" : "no");
         return;
     }
     if (e->type == SDL_EVENT_GAMEPAD_REMOVED) {
@@ -796,6 +798,91 @@ static void input_update(void) {
     som_hid_set_pad(buttons, lx, ly, rx, ry);
 }
 
+/* ---- rumble: the game's vibration (hooks_hid.c) -> the real motors, on this (main, JNI-attached) thread ----
+ * The Switch sends two bands per motor (HD rumble: amplitude + frequency). A gamepad with rumble gets the low band on
+ * its low-frequency (big) motor and the high band on its high-frequency (small) motor; Android motors take no
+ * frequency, so that part cannot be reproduced. A device whose controller has no motor of its own (built-in handheld
+ * controls, touch controls) uses the device vibrator with the stronger band. Each output is re-issued only when the
+ * level changes or before its duration runs out, and stops when the game stops sending (paused, background, sidebar). */
+int som_hid_vibration(float *low, float *high, int64_t max_age_ns); /* hooks_hid.c */
+
+#define RUMBLE_MS 400u          /* each command's length: a lost update stops on its own */
+#define RUMBLE_REFRESH_MS 250u  /* a steady level is re-issued this often */
+#define RUMBLE_STALE_NS 300000000ll
+
+static SDL_Haptic *g_haptic; /* device vibrator fallback */
+static int g_haptic_tried;
+
+static bool pad_has_rumble(SDL_Gamepad *p) {
+    return SDL_GetBooleanProperty(SDL_GetGamepadProperties(p), SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false);
+}
+
+/* amplitude 0..1 in 1/64 steps (per-frame jitter below that is not felt and would only re-trigger the motors); any
+ * nonzero amplitude stays at least one step */
+static Uint16 rumble_level(float a) {
+    if (!(a > 0)) return 0;
+    int s = (int)(a * 64.f + .5f);
+    s = s < 1 ? 1 : s > 64 ? 64 : s;
+    return (Uint16)(s * 65535 / 64);
+}
+
+static void rumble_update(void) {
+    static Uint16 last_lo, last_hi;
+    static Uint64 refresh_at;
+    static bool used_haptic;
+    float lo = 0, hi = 0;
+    if (!g_background && !g_sidebar_open && !g_text_input_open) som_hid_vibration(&lo, &hi, RUMBLE_STALE_NS);
+    Uint16 qlo = rumble_level(lo), qhi = rumble_level(hi);
+    Uint64 now = SDL_GetTicks();
+    bool on = qlo || qhi, changed = qlo != last_lo || qhi != last_hi;
+    if (!changed && (!on || now < refresh_at)) return;
+    last_lo = qlo, last_hi = qhi;
+    refresh_at = now + RUMBLE_REFRESH_MS;
+    bool any_pad = false;
+    for (int i = 0; i < 4; i++)
+        if (g_pads[i] && pad_has_rumble(g_pads[i])) {
+            SDL_RumbleGamepad(g_pads[i], qlo, qhi, on ? RUMBLE_MS : 0);
+            any_pad = true;
+        }
+    if (any_pad) {
+        if (used_haptic && g_haptic) SDL_StopHapticRumble(g_haptic), used_haptic = false;
+        return;
+    }
+    if (!g_haptic && !g_haptic_tried && on) {
+        g_haptic_tried = 1;
+        int n = 0;
+        /* initialised here, not in SDL_Init: a device without a vibrator must not stop the app */
+        SDL_HapticID *ids = SDL_InitSubSystem(SDL_INIT_HAPTIC) ? SDL_GetHaptics(&n) : NULL;
+        for (int i = 0; ids && i < n && !g_haptic; i++) {
+            SDL_Haptic *h = SDL_OpenHaptic(ids[i]);
+            if (h && SDL_InitHapticRumble(h)) g_haptic = h;
+            else if (h) SDL_CloseHaptic(h);
+        }
+        SDL_free(ids);
+        som_log("rumble: no gamepad with rumble; device vibrator %s", g_haptic ? SDL_GetHapticName(g_haptic) : "not found");
+    }
+    if (!g_haptic) return;
+    float strength = (float)(qlo > qhi ? qlo : qhi) / 65535.f;
+    if (on) SDL_PlayHapticRumble(g_haptic, strength, RUMBLE_MS), used_haptic = true;
+    else if (used_haptic) SDL_StopHapticRumble(g_haptic), used_haptic = false;
+}
+
+/* SDL, the window or Vulkan could not start: main returns and SDL finishes the activity, which looks to the user like
+ * an instant close with no crash (no "keeps stopping", no crash exit reason, a log only in app storage). Save the log
+ * to Download/somniel_logs and say so before going. */
+static int startup_failed(const char *what) {
+    som_log("startup failed: %s", what);
+    char reason[200];
+    snprintf(reason, sizeof reason, "Somniel could not start: %s", what);
+    int saved = som_export_log_now("somniel_startup", reason);
+    char msg[400];
+    snprintf(msg, sizeof msg, "%s. %s", reason,
+             saved ? "A log was saved to Download/somniel_logs: please attach it to a bug report."
+                   : "Saving a log failed: please report this with your device's GPU and Android version.");
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Somniel", msg, NULL); /* blocks until dismissed */
+    return 1;
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
@@ -844,14 +931,14 @@ int main(int argc, char **argv) {
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1"); /* Back is the game's B, not "close the app" */
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMEPAD)) {
         som_log("SDL_Init failed: %s", SDL_GetError());
-        return 1;
+        return startup_failed("SDL_Init failed");
     }
     g.window = SDL_CreateWindow("Somniel", 1920, 1080, SDL_WINDOW_VULKAN | SDL_WINDOW_FULLSCREEN);
     if (!g.window) {
         som_log("SDL_CreateWindow failed: %s", SDL_GetError());
-        return 1;
+        return startup_failed("the game window could not be created");
     }
-    if (!init_vulkan(&g)) return 1;
+    if (!init_vulkan(&g)) return startup_failed("Vulkan could not be initialised on this GPU (see the log for the step)");
     g_gfx = &g;
     SDL_AddEventWatch(lifecycle_watch, NULL);
 
@@ -902,6 +989,7 @@ int main(int argc, char **argv) {
             }
         }
         input_update();
+        rumble_update();
         if (g_want_surface) { /* set by the lifecycle watch; retried every pass until the new native window is usable */
             pthread_mutex_lock(&g_gfx_mu);
             destroy_surface(&g);

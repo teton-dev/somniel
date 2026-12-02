@@ -19,6 +19,8 @@ import java.util.zip.ZipInputStream;
 /**
  * Installs a mod archive (.zip or .7z) as a Cobalt mod: the folder that holds Data/ or patches/ (the archive may wrap
  * it in other folders, or hold several mods side by side) is moved to <external files>/sd/engage/mods/&lt;name&gt;/.
+ * A folder of Atmosphere code patches (&lt;build id&gt;.ips, the console release of an exefs mod) is installed the same
+ * way; Somniel applies those itself at game start (exefs_patches.c), with or without Cobalt.
  * Extraction goes to a scratch folder first, so a broken archive never leaves half a mod where Cobalt scans.
  */
 final class ModImporter {
@@ -149,7 +151,7 @@ final class ModImporter {
             String n = k.getName().toLowerCase(java.util.Locale.ROOT);
             if (k.isDirectory()) {
                 for (String m : MOD_DIRS) if (n.equals(m)) return true;
-            } else if (n.endsWith(".nro") || n.endsWith(".lua")) {
+            } else if (n.endsWith(".nro") || n.endsWith(".lua") || n.endsWith(".ips")) {
                 return true;
             }
         }
@@ -186,8 +188,12 @@ final class ModImporter {
                     names.add(k.getName());
                 }
         }
-        if (mods.isEmpty())
-            throw new IOException("no mod found in the archive (expected a folder with Data, patches or plugins)");
+        if (mods.isEmpty()) {
+            if (containsPchtxt(tmp))
+                throw new IOException("this is the emulator release of a code patch (.pchtxt); import the Switch/console"
+                        + " release (.ips) of the same mod instead");
+            throw new IOException("no mod found in the archive (expected a folder with Data, patches, plugins or .ips)");
+        }
 
         File on = new File(engage, "mods"), off = new File(engage, "mods_disabled");
         Result r = new Result();
@@ -203,6 +209,15 @@ final class ModImporter {
         }
         r.message = "Installed " + String.join(", ", r.names) + ".";
         return r;
+    }
+
+    private static boolean containsPchtxt(File dir) {
+        File[] kids = dir.listFiles();
+        if (kids == null) return false;
+        for (File k : kids)
+            if (k.isDirectory() ? containsPchtxt(k) : k.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".pchtxt"))
+                return true;
+        return false;
     }
 
     private static String baseName(String s) {

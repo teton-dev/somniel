@@ -6,6 +6,8 @@
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- controller and device rumble for the game's vibration (normal permission, granted at install) -->
+    <uses-permission android:name="android.permission.VIBRATE" />
 
     <application
         android:label="Somniel"

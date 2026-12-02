@@ -110,9 +110,9 @@ void *SDL_GetAndroidActivity(void);
 
 typedef struct { char prefix[48], reason[256]; } ExportJob;
 
-static void *export_thread(void *arg) {
-    ExportJob *j = (ExportJob *)arg;
-    sleep(3); /* let the next few log lines (stats, retries, the stall dump) land in the copy */
+/* Hands somniel.log to LogExporter.exportLog on this thread (blocking: MediaStore write, then a toast). 1 when the
+ * call went through. */
+static int export_now(const char *prefix, const char *reason) {
     char path[600];
     snprintf(path, sizeof path, "%s/somniel.log", som_log_dir());
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
@@ -131,8 +131,8 @@ static void *export_thread(void *arg) {
         jmethodID m = ek ? (*env)->GetStaticMethodID(env, ek, "exportLog",
                                                      "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V") : NULL;
         if (m) {
-            jstring jp = (*env)->NewStringUTF(env, path), jf = (*env)->NewStringUTF(env, j->prefix),
-                    jr = (*env)->NewStringUTF(env, j->reason);
+            jstring jp = (*env)->NewStringUTF(env, path), jf = (*env)->NewStringUTF(env, prefix),
+                    jr = (*env)->NewStringUTF(env, reason);
             (*env)->CallStaticVoidMethod(env, ek, m, act, jp, jf, jr);
             ok = !(*env)->ExceptionCheck(env);
             (*env)->DeleteLocalRef(env, jp);
@@ -147,10 +147,19 @@ static void *export_thread(void *arg) {
         (*env)->DeleteLocalRef(env, ak);
         (*env)->DeleteLocalRef(env, act);
     }
-    som_log("log export (%s) %s", j->prefix, ok ? "handed to LogExporter" : "FAILED (no JNI/activity/class)");
+    som_log("log export (%s) %s", prefix, ok ? "handed to LogExporter" : "FAILED (no JNI/activity/class)");
+    return ok;
+}
+
+static void *export_thread(void *arg) {
+    ExportJob *j = (ExportJob *)arg;
+    sleep(3); /* let the next few log lines (stats, retries, the stall dump) land in the copy */
+    export_now(j->prefix, j->reason);
     free(j);
     return NULL;
 }
+
+int som_export_log_now(const char *prefix, const char *reason) { return export_now(prefix, reason); }
 
 void som_export_log(const char *prefix, const char *reason) {
     ExportJob *j = calloc(1, sizeof *j);

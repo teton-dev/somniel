@@ -11,6 +11,7 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
@@ -25,6 +26,8 @@ import android.widget.Toast;
 /**
  * The in-game sidebar: a panel that slides in from the left over the SDL surface (plain Android views, so it needs no
  * extra libraries). Opened by Android's Back (SomnielActivity catches it before SDL, so the game never sees it).
+ * On a device with a second display (an AYN Thor) it opens full screen there instead (DualScreen.hostSidebar), and
+ * Back from either screen steps back or closes it.
  *
  * Working today: Restart Game, Quit Game, the FPS and Frametime monitors. Visual only so far: the frame-rate
  * drop-down and the render-scale slider (remembered, nothing reads them yet). The Mods page switches mod folders on and off.
@@ -204,12 +207,24 @@ final class Sidebar {
         showGraphics(false);
         refreshDual();
         refreshShare();
+        refreshLogNote();
         SomnielActivity.nativeSidebarOpen(true);
+        if (home == null) { home = (ViewGroup) root.getParent(); homeIndex = home.indexOfChild(root); }
+        // a dual-screen device: full screen on the second display, so the game stays in view
+        hostWin = act.dualScreen() != null ? act.dualScreen().hostSidebar(root, this::hostLost) : null;
+        layoutFor(hostWin != null);
         root.setVisibility(View.VISIBLE);
-        panel.setTranslationX(-px(340));
-        panel.animate().translationX(0).setDuration(180).setListener(null).start();
-        scrim.setAlpha(0f);
-        scrim.animate().alpha(1f).setDuration(180).start();
+        if (hostWin != null) {
+            panel.setTranslationX(0);
+            panel.setAlpha(0f);
+            panel.animate().alpha(1f).setDuration(150).setListener(null).start();
+        } else {
+            panel.setAlpha(1f);
+            panel.setTranslationX(-px(340));
+            panel.animate().translationX(0).setDuration(180).setListener(null).start();
+            scrim.setAlpha(0f);
+            scrim.animate().alpha(1f).setDuration(180).start();
+        }
         firstFocus.requestFocus();
     }
 
@@ -223,18 +238,175 @@ final class Sidebar {
         if (!open) return;
         open = false;
         SomnielActivity.nativeSidebarOpen(false);
-        scrim.animate().alpha(0f).setDuration(150).start();
-        panel.animate().translationX(-px(340)).setDuration(150).setListener(new AnimatorListenerAdapter() {
-            @Override public void onAnimationEnd(Animator a) {
-                if (!open) root.setVisibility(View.GONE);
-            }
-        }).start();
+        if (hostWin != null) {
+            panel.animate().alpha(0f).setDuration(120).setListener(new AnimatorListenerAdapter() {
+                @Override public void onAnimationEnd(Animator a) {
+                    if (!open) { root.setVisibility(View.GONE); unhost(); }
+                }
+            }).start();
+        } else {
+            scrim.animate().alpha(0f).setDuration(150).start();
+            panel.animate().translationX(-px(340)).setDuration(150).setListener(new AnimatorListenerAdapter() {
+                @Override public void onAnimationEnd(Animator a) {
+                    if (!open) root.setVisibility(View.GONE);
+                }
+            }).start();
+        }
         act.sidebarClosed();
     }
 
+    // ---- the second display (dual-screen devices) ----
+
+    private ViewGroup home;       // the activity's content view, where the sidebar lives on the main screen
+    private int homeIndex;
+    private android.view.Window hostWin; // the second display's window while the sidebar is shown there
+    private final java.util.ArrayList<android.app.Dialog> hostedDialogs = new java.util.ArrayList<>();
+
+    /** Panel only (main screen: 340 dp from the left over a dimmed game) or full screen (second display). */
+    private void layoutFor(boolean full) {
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) panel.getLayoutParams();
+        lp.width = full ? -1 : px(340);
+        panel.setLayoutParams(lp);
+        GradientDrawable bg = (GradientDrawable) panel.getBackground();
+        float r = full ? 0 : px(18);
+        bg.setCornerRadii(new float[] {0, 0, r, r, r, r, 0, 0});
+        scrim.setVisibility(full ? View.GONE : View.VISIBLE);
+    }
+
+    /** Back from the second display to the main screen's view tree, where it waits for the next open. */
+    private void unhost() {
+        if (hostWin == null) return;
+        hostWin = null;
+        for (android.app.Dialog d : hostedDialogs) if (d.isShowing()) d.dismiss(); // they would outlive their sidebar there
+        hostedDialogs.clear();
+        if (act.dualScreen() != null) act.dualScreen().unhostSidebar();
+        if (root.getParent() instanceof ViewGroup) ((ViewGroup) root.getParent()).removeView(root);
+        home.addView(root, Math.min(homeIndex, home.getChildCount()), new ViewGroup.LayoutParams(-1, -1));
+        layoutFor(false);
+        panel.setAlpha(1f);
+    }
+
+    /** The second display went away, or the game left the screen (Home, app switch): the sidebar closes. */
+    private void hostLost() {
+        boolean wasOpen = open;
+        open = false;
+        panel.animate().cancel();
+        root.setVisibility(View.GONE);
+        unhost();
+        if (wasOpen) {
+            SomnielActivity.nativeSidebarOpen(false);
+            act.sidebarClosed();
+        }
+    }
+
+    /** Where the sidebar's dialogs and choice lists open: the display the sidebar is on. */
+    private Context ui() {
+        Context c = hostWin != null && act.dualScreen() != null ? act.dualScreen().sidebarContext() : null;
+        return c != null ? c : act;
+    }
+
+    /** A dialog on the sidebar's display. On the second display it is remembered so keys can reach it ({@link #dispatchKey}). */
+    private AlertDialog.Builder dialog() {
+        final boolean hosted = hostWin != null;
+        return new AlertDialog.Builder(ui(), android.R.style.Theme_DeviceDefault_Dialog_Alert) {
+            @Override public AlertDialog create() {
+                AlertDialog d = super.create();
+                android.view.Window w = d.getWindow();
+                if (hosted && hostWin != null && w != null) {
+                    // a child window of the Presentation (as a popup is of its anchor's window): it opens on that
+                    // display whatever token rules the Android version applies to presentation contexts
+                    android.view.WindowManager.LayoutParams lp = w.getAttributes();
+                    lp.token = hostWin.getDecorView().getWindowToken();
+                    lp.type = android.view.WindowManager.LayoutParams.TYPE_APPLICATION_ATTACHED_DIALOG;
+                    w.setAttributes(lp);
+                    hostedDialogs.add(d);
+                }
+                return d;
+            }
+        };
+    }
+
+    private interface Pick { void picked(int index); }
+
+    /** A drop-down: a PopupMenu at the row on the main screen; a list dialog on the second display (keys reach a dialog there, not a popup). */
+    private void pick(View anchor, String[] names, Pick then) {
+        if (hostWin != null) {
+            dialog().setItems(names, (d, k) -> then.picked(k)).show();
+            return;
+        }
+        android.widget.PopupMenu m = new android.widget.PopupMenu(act, anchor);
+        for (int k = 0; k < names.length; k++) m.getMenu().add(0, k, k, names[k]);
+        m.setOnMenuItemClickListener(it -> { then.picked(it.getItemId()); return true; });
+        m.show();
+    }
+
+    private static boolean isNavKey(int k) {
+        return k == KeyEvent.KEYCODE_DPAD_UP || k == KeyEvent.KEYCODE_DPAD_DOWN || k == KeyEvent.KEYCODE_DPAD_LEFT
+                || k == KeyEvent.KEYCODE_DPAD_RIGHT || k == KeyEvent.KEYCODE_DPAD_CENTER || k == KeyEvent.KEYCODE_ENTER
+                || k == KeyEvent.KEYCODE_BUTTON_A;
+    }
+
+    /** The view a page starts on (the first one the D-pad reaches). */
+    private View pageFocus() {
+        return modsShown ? modsFocus : touchShown ? touchFocus : graphicsShown ? graphicsFocus : firstFocus;
+    }
+
+    /** The newest dialog the sidebar opened on the second display that is still showing, or null. */
+    private android.app.Dialog frontDialog() {
+        for (int i = hostedDialogs.size() - 1; i >= 0; i--) {
+            android.app.Dialog d = hostedDialogs.get(i);
+            if (d.isShowing()) return d;
+            hostedDialogs.remove(i);
+        }
+        return null;
+    }
+
+    /**
+     * Keys while the sidebar is open (except Back and B, see {@link #back}). On the main screen they go to the panel's
+     * views as before. On the second display the main screen usually keeps the input focus, so the activity hands them
+     * over: to the newest dialog there, else the panel; and since that window's own input stage never sees them, the
+     * D-pad's focus moves are done here when no view takes the key.
+     */
+    boolean dispatchKey(KeyEvent e) {
+        android.app.Dialog d = hostWin != null ? frontDialog() : null;
+        android.view.Window w = d != null ? d.getWindow() : hostWin != null ? hostWin : act.getWindow();
+        if (w == null) return false;
+        if (hostWin != null && e.getAction() == KeyEvent.ACTION_DOWN && w.getDecorView().isInTouchMode()
+                && isNavKey(e.getKeyCode())) {
+            // touch mode is kept per display (Thor, Android 13): a key that arrives through the main screen does not
+            // end it on the second one, so nothing there could take focus. Leave it the way the input stage would,
+            // and like it, use this first key only to show where the focus is.
+            View decor = w.getDecorView();
+            View f = decor.findFocus();
+            if (f == null && d == null) f = pageFocus();
+            if (f == null && decor instanceof ViewGroup)
+                f = android.view.FocusFinder.getInstance().findNextFocus((ViewGroup) decor, null, View.FOCUS_DOWN);
+            if (f != null) { f.requestFocusFromTouch(); return true; }
+        }
+        if (w.superDispatchKeyEvent(e)) return true;
+        if (hostWin == null || e.getAction() != KeyEvent.ACTION_DOWN) return false;
+        int dir;
+        switch (e.getKeyCode()) {
+            case KeyEvent.KEYCODE_DPAD_UP: dir = View.FOCUS_UP; break;
+            case KeyEvent.KEYCODE_DPAD_DOWN: dir = View.FOCUS_DOWN; break;
+            case KeyEvent.KEYCODE_DPAD_LEFT: dir = View.FOCUS_LEFT; break;
+            case KeyEvent.KEYCODE_DPAD_RIGHT: dir = View.FOCUS_RIGHT; break;
+            default: return false;
+        }
+        View decor = w.getDecorView();
+        if (!(decor instanceof ViewGroup)) return false;
+        View next = android.view.FocusFinder.getInstance().findNextFocus((ViewGroup) decor, decor.findFocus(), dir);
+        if (next == null) return false;
+        next.requestFocus(dir);
+        return true;
+    }
+
     /** Back or B while a sub-page is showing returns to the main page first. Returns true if it handled the press. */
+    @SuppressWarnings("deprecation") // Dialog.onBackPressed: the dialog's own Back (cancel when cancelable)
     boolean back() {
         if (!open) return false;
+        android.app.Dialog d = hostWin != null ? frontDialog() : null;
+        if (d != null) { d.onBackPressed(); return true; } // a dialog on the second display closes first
         if (modsShown) { leaveMods(() -> showMods(false)); return true; }
         if (touchShown) { showTouch(false); return true; }
         if (graphicsShown) { showGraphics(false); return true; }
@@ -302,17 +474,15 @@ final class Sidebar {
         Button fps = row("", null);
         fps.setText("Frame rate: " + fpsSel[0] + " FPS  ▾");
         fps.setOnClickListener(v -> {
-            android.widget.PopupMenu m = new android.widget.PopupMenu(act, fps);
-            for (int i = 0; i < FPS_CHOICES.length; i++) m.getMenu().add(0, FPS_CHOICES[i], i, FPS_CHOICES[i] + " FPS");
-            m.setOnMenuItemClickListener(it -> {
-                fpsSel[0] = it.getItemId();
+            String[] names = new String[FPS_CHOICES.length];
+            for (int i = 0; i < FPS_CHOICES.length; i++) names[i] = FPS_CHOICES[i] + " FPS";
+            pick(fps, names, k -> {
+                fpsSel[0] = FPS_CHOICES[k];
                 prefs.edit().putInt("fps_target", fpsSel[0]).commit();
                 SomnielActivity.nativeSetFrameRate(fpsSel[0]); // takes effect at once
                 fps.setText("Frame rate: " + fpsSel[0] + " FPS  ▾");
                 warnPacing(fpsSel[0]);
-                return true;
             });
-            m.show();
         });
         mainPage.addView(fps);
 
@@ -332,7 +502,7 @@ final class Sidebar {
         mainPage.addView(divider());
         mainPage.addView(row("Graphics...", v -> showGraphics(true)));
         mainPage.addView(row("Mods...", v -> showMods(true)));
-        mainPage.addView(row("Import / Export Saves...", v -> new AlertDialog.Builder(act, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        mainPage.addView(row("Import / Export Saves...", v -> dialog()
                 .setTitle("Import / Export Saves")
                 .setMessage("Export: saves all your current saves to a .zip file wherever you choose (the game keeps "
                         + "running).\n\n"
@@ -358,8 +528,15 @@ final class Sidebar {
             shareRow = check("Share anonymous performance & crash data", tel.enabled(), on -> { if (!shareBusy) tel.setConsent(on); });
             mainPage.addView(shareRow);
         }
-        mainPage.addView(row("Save diagnostic log", v -> new Thread(() ->
-                LogExporter.exportLog(act, LogExporter.logPath(act), "somniel_manual", "Saved by the user from the sidebar")).start()));
+        mainPage.addView(row("Save diagnostic log", v -> new Thread(() -> {
+            LogExporter.exportManual(act);
+            act.runOnUiThread(this::refreshLogNote);
+        }).start()));
+        logNote = text("", 12, false); // crash logs that could not be saved to Downloads when they happened
+        logNote.setTextColor(0xFFFFC46B);
+        logNote.setPadding(px(20), 0, px(20), px(10));
+        mainPage.addView(logNote);
+        refreshLogNote();
         mainPage.addView(check("Check for updates at startup", act.updateCheckEnabled(), on -> act.setUpdateCheckEnabled(on)));
         mainPage.addView(row("Check for updates", v -> act.checkForUpdates(true)));
         mainPage.addView(divider());
@@ -392,7 +569,7 @@ final class Sidebar {
             for (float hz : reach) if (divides(fps, hz)) return;
             StringBuilder list = new StringBuilder();
             for (float hz : reach) list.append(list.length() > 0 ? ", " : "").append(Math.round(hz));
-            new AlertDialog.Builder(act, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            dialog()
                     .setTitle("Uneven frame pacing")
                     .setMessage(fps + " FPS will be unevenly paced on this screen: it switches its refresh rate between "
                             + Math.round(floor) + " and " + Math.round(ceil) + " Hz (" + list + " Hz), and " + fps
@@ -414,7 +591,7 @@ final class Sidebar {
                 ? "\n\nThis screen has a " + rates + " option: turn it on in Android's display settings (screen refresh "
                         + "rate or motion smoothness)."
                 : "\n\nThis screen does not offer " + rates + ".";
-        new AlertDialog.Builder(act, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        dialog()
                 .setTitle("Uneven frame pacing")
                 .setMessage(msg)
                 .setPositiveButton("OK", null)
@@ -492,6 +669,15 @@ final class Sidebar {
         shareBusy = true;
         shareRow.setChecked(act.telemetry().enabled());
         shareBusy = false;
+    }
+
+    private TextView logNote;
+
+    private void refreshLogNote() {
+        int n = LogExporter.pendingCount(act);
+        logNote.setVisibility(n > 0 ? View.VISIBLE : View.GONE);
+        logNote.setText(n + " crash log" + (n == 1 ? " is" : "s are") + " kept in the app (Downloads could not be "
+                + "written): \"Save diagnostic log\" saves " + (n == 1 ? "it" : "them") + " too.");
     }
 
     private CheckBox dualRow;
@@ -685,7 +871,7 @@ final class Sidebar {
 
     /** "Restart to apply?" after a mod change. IMPORT MORE (left) opens the picker again so several mods can be added first. */
     private void confirmRestartForMods(String msg) {
-        new AlertDialog.Builder(act, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        dialog()
                 .setTitle("Restart to apply?").setMessage(msg)
                 .setNeutralButton("Import more", (d, w) -> act.pickModArchive())
                 .setNegativeButton("Cancel", null)
@@ -715,14 +901,14 @@ final class Sidebar {
             act.runOnUiThread(() -> {
                 importing = false;
                 if (got == null) {
-                    new AlertDialog.Builder(act, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    dialog()
                             .setTitle("Could not import saves").setMessage("Nothing was changed: " + why + ".")
                             .setPositiveButton("OK", null).show();
                     return;
                 }
                 StringBuilder names = new StringBuilder();
                 for (String n : got.names) names.append(names.length() > 0 ? ", " : "").append(n);
-                new AlertDialog.Builder(act, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                dialog()
                         .setTitle("Import " + got.names.size() + " save file" + (got.names.size() == 1 ? "" : "s") + "?")
                         .setMessage(names + "\n\nThe game restarts, backs up your current saves to "
                                 + SaveImporter.BACKUP_DIR + ", removes them and loads these. Unsaved progress is lost.")
@@ -760,7 +946,7 @@ final class Sidebar {
             act.runOnUiThread(() -> {
                 importing = false;
                 if (why != null) {
-                    new AlertDialog.Builder(act, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    dialog()
                             .setTitle("Could not export saves").setMessage("Nothing was exported: " + why + ".")
                             .setPositiveButton("OK", null).show();
                     return;
@@ -807,7 +993,7 @@ final class Sidebar {
     /** Runs after, but first asks what to do with unapplied checkbox changes. */
     private void leaveMods(Runnable after) {
         if (pendingModChanges() == 0) { after.run(); return; }
-        new AlertDialog.Builder(act, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        dialog()
                 .setTitle("Apply mod changes?")
                 .setMessage("You changed which mods are on. The game must restart for mods to take effect.")
                 .setPositiveButton("Apply", (d, w) -> applyMods(after))
@@ -1011,30 +1197,26 @@ final class Sidebar {
             final Button b = row("", null);
             gfxRows[i] = b;
             b.setOnClickListener(v -> {
-                android.widget.PopupMenu m = new android.widget.PopupMenu(act, b);
-                for (int k = 0; k < names.length; k++) m.getMenu().add(0, k, k, graphicsName(i, k));
-                m.setOnMenuItemClickListener(it -> {
-                    gfxPending[i] = it.getItemId();
+                String[] shown = new String[names.length];
+                for (int k = 0; k < names.length; k++) shown[k] = graphicsName(i, k);
+                pick(b, shown, k -> {
+                    gfxPending[i] = k;
                     b.setText(title + ": " + graphicsName(i, gfxPending[i]) + "  ▾");
-                    return true;
                 });
-                m.show();
             });
             graphicsPage.addView(b);
         }
         // GPU driver: the system one or an installed package
         driverRow = row("", null);
         driverRow.setOnClickListener(v -> {
-            android.widget.PopupMenu m = new android.widget.PopupMenu(act, driverRow);
             java.util.List<String> names = installedDrivers();
-            m.getMenu().add(0, 0, 0, "System driver");
-            for (int k = 0; k < names.size(); k++) m.getMenu().add(0, k + 1, k + 1, names.get(k));
-            m.setOnMenuItemClickListener(it -> {
-                driverPending = it.getItemId() == 0 ? "system" : names.get(it.getItemId() - 1);
+            String[] shown = new String[names.size() + 1];
+            shown[0] = "System driver";
+            for (int k = 0; k < names.size(); k++) shown[k + 1] = names.get(k);
+            pick(driverRow, shown, k -> {
+                driverPending = k == 0 ? "system" : names.get(k - 1);
                 refreshDriverRow();
-                return true;
             });
-            m.show();
         });
         graphicsPage.addView(driverRow);
         graphicsPage.addView(row("Import driver...", v -> act.pickDriverZip()));
@@ -1085,7 +1267,7 @@ final class Sidebar {
             Toast.makeText(act, "Settings applied.", Toast.LENGTH_SHORT).show();
             return;
         }
-        new AlertDialog.Builder(act, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        dialog()
                 .setTitle("Restart to apply?")
                 .setMessage("Some of these settings take effect when the game restarts. Unsaved progress is lost.")
                 .setPositiveButton("Restart", (d, w) -> act.restartGame())
@@ -1241,7 +1423,7 @@ final class Sidebar {
     private interface Toggle { void on(boolean checked); }
 
     private void confirm(String title, String msg, String yes, Runnable action) {
-        new AlertDialog.Builder(act, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        dialog()
                 .setTitle(title).setMessage(msg)
                 .setPositiveButton(yes, (d, w) -> action.run())
                 .setNegativeButton("Cancel", null)

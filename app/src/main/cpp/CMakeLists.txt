@@ -32,6 +32,7 @@ add_library(somniel SHARED
     debug_socket.c
     lz4_block.c
     nso_loader.c
+    exefs_patches.c
     nro_loader.c
     guest.c
     patcher.c

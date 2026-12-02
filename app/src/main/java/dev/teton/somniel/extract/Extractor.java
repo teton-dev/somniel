@@ -93,11 +93,25 @@ public final class Extractor {
     private static void checkExefs(File dir) throws IOException {
         File main = new File(dir, "main");
         if (!main.isFile() || !new File(dir, "main.npdm").isFile()) throw new ExtractException("The exefs is missing main or main.npdm.");
-        byte[] m = new byte[4];
-        try (java.io.FileInputStream in = new java.io.FileInputStream(main)) {
-            if (in.read(m) != 4 || m[0] != 'N' || m[1] != 'S' || m[2] != 'O' || m[3] != '0') throw new ExtractException("exefs/main is not an NSO.");
+        byte[] h = new byte[0x60];
+        try (java.io.DataInputStream in = new java.io.DataInputStream(new java.io.FileInputStream(main))) {
+            in.readFully(h);
+        } catch (java.io.EOFException e) {
+            throw new ExtractException("exefs/main is not an NSO.");
         }
+        if (h[0] != 'N' || h[1] != 'S' || h[2] != 'O' || h[3] != '0') throw new ExtractException("exefs/main is not an NSO.");
+        // Somniel's hooks and patches use fixed 2.0.0 code offsets, so any other version would crash at boot. This runs
+        // before the RomFS is written, so a wrong update is refused in seconds rather than after ~20 GB.
+        if (!java.util.Arrays.equals(java.util.Arrays.copyOfRange(h, 0x40, 0x60), MAIN_2_0_0_BUILD_ID))
+            throw new ExtractException("The update is not Engage version 2.0.0 (build id " + Keys.hex(h, 0x40, 16)
+                    + "). Somniel needs the 2.0.0 update (v327680); earlier updates such as 1.1 to 1.3 are not supported.");
     }
+
+    /** The NSO build id (header 0x40, 32 bytes) of Engage 2.0.0's main; the same id as kMainBuildId in game_patches.c. */
+    private static final byte[] MAIN_2_0_0_BUILD_ID = {
+            (byte) 0x8c, 0x08, (byte) 0xb9, 0x71, (byte) 0x9e, 0x08, 0x5f, (byte) 0x91,
+            (byte) 0x84, 0x7b, 0x5e, 0x0f, (byte) 0x93, 0x5d, (byte) 0x94, (byte) 0x88,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 
     private static Nca findProgram(Pfs0 nsp, Keys keys, Nca.TitleKeys tk, String what) throws IOException {
         IOException first = null;

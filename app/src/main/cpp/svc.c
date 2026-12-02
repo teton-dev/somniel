@@ -891,8 +891,20 @@ void som_crash_handler(int sig, siginfo_t *info, void *uc, int in_guest) {
     (void)in_guest;
     if (!t_ctx) { /* not a guest thread: not ours (but the opt-in crash report still gets the faulting library+offset) */
         ucontext_t *hu = (ucontext_t *)uc;
-        Dl_info di;
-        if (dladdr((void *)hu->uc_mcontext.pc, &di) && di.dli_fname && di.dli_fbase) {
+        Dl_info di = {0};
+        /* ART recovers from its own faults (implicit null, suspend and stack-overflow checks in compiled Java code;
+         * JIT code has no dladdr entry): those must not leave a crash marker, or the next launch reports a crash
+         * that never happened. */
+        static const char *const art_code[] = {".oat", ".odex", ".art", "/libart.so"};
+        int art = 0;
+        if (dladdr((void *)hu->uc_mcontext.pc, &di) && di.dli_fname) {
+            size_t fl = strlen(di.dli_fname);
+            for (size_t k = 0; k < sizeof art_code / sizeof art_code[0]; k++) {
+                size_t sl = strlen(art_code[k]);
+                if (fl >= sl && !strcmp(di.dli_fname + fl - sl, art_code[k])) art = 1;
+            }
+        }
+        if (!art && di.dli_fname && di.dli_fbase) {
             const char *base = strrchr(di.dli_fname, '/');
             char rep[256];
             snprintf(rep, sizeof rep, "kind=host\nsignal=%d\nframe0=%s+0x%llx\n", sig, base ? base + 1 : di.dli_fname,

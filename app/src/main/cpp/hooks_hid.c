@@ -1,6 +1,6 @@
 /* nn::hid replacements: one connected controller, neutral until M4 feeds it
  * from SDL3. Docked it is a full-key controller (id 0, style bit 0). Vibration
- * is accepted and discarded, the six-axis sensor reads at rest, and the mouse
+ * values are kept per motor for main.c to play (som_hid_vibration), the six-axis sensor reads at rest, and the mouse
  * and keyboard report no input. State layouts follow libnx HID, and the
  * handle tables and call conventions follow engage-pc-recomp runtime/ov_input.c
  * (MIT, see hook.h). */
@@ -8,6 +8,7 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
 
 #include "debug_log.h"
 #include "hook.h"
@@ -324,9 +325,84 @@ static void hid_six_axis_handles(GuestCtx *c) {
     ret_x(c, n);
 }
 
+/* ---- vibration ----
+ * The game (App.VibrationManager -> nn::hid::SendVibrationValue) sends the controller's two motors (left and right
+ * grip: handle byte 2) a value every frame: amplitude 0..1 and frequency in Hz for a low and a high band (HD rumble).
+ * Hooks run on guest threads, where SDL/JNI must not be called, so the newest value per motor is only stored here;
+ * the main thread reads it with som_hid_vibration() and drives the real motors. */
+static const VibrationValue kVibIdle = {0, 160, 0, 320}; /* the SDK's "stopped" value */
+static VibrationValue g_vib[2] = {{0, 160, 0, 320}, {0, 160, 0, 320}};
+static int64_t g_vib_sent_ns[2];
+static unsigned g_vib_logged;
+
+static float vib_amp(float a) { return a > 0 ? (a < 1 ? a : 1) : 0; } /* also turns NaN into 0 */
+
+static int64_t mono_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+/* our controller's vibration motor for a handle (0 left, 1 right), or -1 */
+static int vib_motor(uint32_t h) {
+    uint32_t style = h & 0xff, id = h >> 8 & 0xff, dev = h >> 16 & 0xff;
+    return (style == PAD_STYLE_INDEX || style == 4 /* handheld */) && id == PAD_ID && dev < 2 ? (int)dev : -1;
+}
+
+static void vib_store(uint32_t handle, const VibrationValue *v) {
+    int m = vib_motor(handle);
+    if (m < 0 || !v) return;
+    VibrationValue s = {vib_amp(v->amp_low), v->freq_low, vib_amp(v->amp_high), v->freq_high};
+    pthread_mutex_lock(&g_lock);
+    int was_on = g_vib[m].amp_low > 0 || g_vib[m].amp_high > 0, on = s.amp_low > 0 || s.amp_high > 0;
+    g_vib[m] = s;
+    g_vib_sent_ns[m] = mono_ns();
+    int log = on && !was_on && g_vib_logged < 200; /* each pulse's start, to prove the game reaches us */
+    if (log) g_vib_logged++;
+    pthread_mutex_unlock(&g_lock);
+    if (log)
+        som_log("hid: vibration starts on motor %d: low %.2f@%.0fHz high %.2f@%.0fHz", m, s.amp_low, s.freq_low,
+                s.amp_high, s.freq_high);
+}
+
+static void hid_vib_send(GuestCtx *c) {
+    const uint32_t *h = arg_p(c, 0);
+    if (h) vib_store(*h, arg_p(c, 1));
+    ret_x(c, 0);
+}
+
+static void hid_vib_send_many(GuestCtx *c) {
+    const uint32_t *h = arg_p(c, 0);
+    const VibrationValue *v = arg_p(c, 1);
+    int n = (int)arg_x(c, 2);
+    for (int i = 0; h && v && i < n && i < 8; i++) vib_store(h[i], &v[i]);
+    ret_x(c, 0);
+}
+
+/* Combined amplitude of both motors per band, for a host that has one rumble pair. A value the game has not refreshed
+ * for max_age_ns counts as stopped (it sends every frame; silence means it is paused or gone). Returns 1 if any. */
+int som_hid_vibration(float *low, float *high, int64_t max_age_ns) {
+    int64_t now = mono_ns();
+    float lo = 0, hi = 0;
+    pthread_mutex_lock(&g_lock);
+    for (int m = 0; m < 2; m++) {
+        if (now - g_vib_sent_ns[m] > max_age_ns) continue;
+        if (g_vib[m].amp_low > lo) lo = g_vib[m].amp_low;
+        if (g_vib[m].amp_high > hi) hi = g_vib[m].amp_high;
+    }
+    pthread_mutex_unlock(&g_lock);
+    *low = lo;
+    *high = hi;
+    return lo > 0 || hi > 0;
+}
+
 static void hid_vib_actual(GuestCtx *c) {
     VibrationValue *out = arg_p(c, 0);
-    if (out) *out = (VibrationValue){0, 160, 0, 320};
+    const uint32_t *h = arg_p(c, 1);
+    int m = h ? vib_motor(*h) : -1;
+    pthread_mutex_lock(&g_lock);
+    if (out) *out = m >= 0 ? g_vib[m] : kVibIdle;
+    pthread_mutex_unlock(&g_lock);
     ret_x(c, 0);
 }
 
@@ -400,8 +476,8 @@ void hooks_hid_register(void) {
     hook_register("_ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE", hid_vibration_handles);
     hook_register("_ZN2nn3hid23GetSixAxisSensorHandlesEPNS0_19SixAxisSensorHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE", hid_six_axis_handles);
     hook_register("_ZN2nn3hid6detail25InitializeVibrationDeviceERKNS0_21VibrationDeviceHandleE", hid_ret_zero);
-    hook_register("_ZN2nn3hid6detail18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE", hid_ret_zero);
-    hook_register("_ZN2nn3hid6detail19SendVibrationValuesEPKNS0_21VibrationDeviceHandleEPKNS0_14VibrationValueEi", hid_ret_zero);
+    hook_register("_ZN2nn3hid6detail18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE", hid_vib_send);
+    hook_register("_ZN2nn3hid6detail19SendVibrationValuesEPKNS0_21VibrationDeviceHandleEPKNS0_14VibrationValueEi", hid_vib_send_many);
     hook_register("_ZN2nn3hid6detail23GetActualVibrationValueEPNS0_14VibrationValueERKNS0_21VibrationDeviceHandleE", hid_vib_actual);
     hook_register("_ZN2nn3hid6detail22GetVibrationDeviceInfoEPNS0_19VibrationDeviceInfoERKNS0_21VibrationDeviceHandleE", hid_vib_info);
     hook_register("_ZN2nn3hid6detail24IsVibrationDeviceMountedEPbRKNS0_21VibrationDeviceHandleE", hid_vib_mounted);

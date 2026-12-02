@@ -139,12 +139,14 @@ public class SomnielActivity extends SDLActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        StartupCrash.install(this); // first: a Java exception from here on, or the last run's tombstone, goes to Downloads
         final String saveMsg = SaveImporter.apply(this); // a save import waiting for this restart: before the game runs
         DualScreen.installBundled(this); // second-display devices: the bundled companion package, before the game boots
         super.onCreate(savedInstanceState);
         goImmersive();
         showSplash(); // first, so the setup dialog, sidebar and notices all draw above it
-        final String faultReason = LogExporter.stashPreviousFault(this); // before the native side truncates somniel.log
+        LogExporter.rotateLog(this); // before the native side truncates somniel.log: keep the last run's as somniel.prev.log
+        final LogExporter.Fault fault = LogExporter.previousFault(this); // a crash or freeze last time: its log is saved below
         telemetry = new Telemetry(this); // before the sidebar: it shows the opt-in toggle
         touch = new TouchControls(this); // below the sidebar, above the game
         touch.setListener(new TouchControls.Listener() {
@@ -157,15 +159,15 @@ public class SomnielActivity extends SDLActivity {
         addContentView(setup.view(), new ViewGroup.LayoutParams(-1, -1));
         if (!SetupDialog.gameFilesPresent(this)) setup.show(); // first boot: ask for the user's game files
         updateTouchControls();
-        if (faultReason != null) getWindow().getDecorView().post(() -> LogExporter.askToSave(this, faultReason));
+        if (fault != null) LogExporter.saveFault(this, fault);
         android.hardware.input.InputManager im = (android.hardware.input.InputManager) getSystemService(INPUT_SERVICE);
         im.registerInputDeviceListener(new android.hardware.input.InputManager.InputDeviceListener() {
             @Override public void onInputDeviceAdded(int id) { updateTouchControls(); }
             @Override public void onInputDeviceRemoved(int id) { updateTouchControls(); }
             @Override public void onInputDeviceChanged(int id) { updateTouchControls(); }
         }, new Handler(Looper.getMainLooper()));
-        dualScreen = new DualScreen(this); // the bottom-screen companion, only when there is a second display and a package
-        dualScreen.start();
+        dualScreen = new DualScreen(this); // the second display: the companion (with a package) and the sidebar
+        dualScreen.start(); // the Presentation is shown from onStart
         nativeSetMonitorLevel(sidebar.monitorLevel());
         nativeSetFrameRate(sidebar.frameRate());
         nativeSetRenderScale(sidebar.renderScale());
@@ -342,8 +344,21 @@ public class SomnielActivity extends SDLActivity {
 
     @Override
     protected void onDestroy() {
-        if (dualScreen != null) dualScreen.stop();
+        if (dualScreen != null) dualScreen.destroy();
         super.onDestroy();
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        if (dualScreen != null) dualScreen.onStart();
+    }
+
+    /** Home, recents or another app: the second display is released (DualScreen), the sidebar closes if it was there. */
+    @Override
+    protected void onStop() {
+        if (dualScreen != null) dualScreen.onStop();
+        super.onStop();
     }
 
     Telemetry telemetry() { return telemetry; }
@@ -488,8 +503,8 @@ public class SomnielActivity extends SDLActivity {
                 if (down) sidebar.back();
                 return true;
             }
-            // the panel's views get the keys (D-pad moves focus, A presses); SDL gets none of them
-            getWindow().superDispatchKeyEvent(e);
+            // the panel's views get the keys (D-pad moves focus, A presses), on whichever display it is; SDL gets none
+            sidebar.dispatchKey(e);
             return true;
         }
         return super.dispatchKeyEvent(e);

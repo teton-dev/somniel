@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "debug_log.h"
 #include "hook.h"
@@ -136,7 +137,7 @@ static void log_chain(int id, GuestCtx *c) {
 
 static void stall_dump(void) {
     som_log("stall: no submit for 8 s, dumping");
-    {   /* fault marker: the next launch asks the user whether to save the log (LogExporter.stashPreviousFault) */
+    {   /* fault marker: the next launch saves this run's log (LogExporter.previousFault) */
         char p[600];
         snprintf(p, sizeof p, "%s/fault_stall.txt", som_log_dir());
         FILE *f = fopen(p, "w");
@@ -213,11 +214,22 @@ static void *watchdog(void *arg) {
     extern volatile int g_bg_pause; /* thread.c: app in the background, guest parked on purpose */
     for (;;) {
         static int was_paused;
-        if (g_bg_pause || was_paused) g_vkr_last_submit_ns = kern_now_ns(); /* a lock is not a stall */
+        int stamped = g_bg_pause || was_paused;
+        if (stamped) g_vkr_last_submit_ns = kern_now_ns(); /* a lock is not a stall */
         was_paused = g_bg_pause;
         if (!dumped && !g_bg_pause && g_vkr_last_submit_ns && kern_now_ns() - g_vkr_last_submit_ns > 8000000000ull) {
             dumped = 1;
             stall_dump();
+        } else if (dumped && !stamped && g_vkr_last_submit_ns && kern_now_ns() - g_vkr_last_submit_ns < 2000000000ull) {
+            /* (!stamped: the timestamp is a real submit, not the background stamp above; a game frozen, then sent
+             * to the background and swiped away, keeps its marker) */
+            /* frames resumed: it was a long load, not a freeze. Remove the marker so a normal quit later is not
+             * reported as a fault at the next launch, and re-arm for a real stall. */
+            char p[600];
+            snprintf(p, sizeof p, "%s/fault_stall.txt", som_log_dir());
+            unlink(p);
+            som_log("stall: submits resumed, fault marker removed");
+            dumped = 0;
         }
         struct timespec d = {10, 0};
         nanosleep(&d, NULL);
