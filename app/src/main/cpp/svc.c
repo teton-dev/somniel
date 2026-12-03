@@ -421,14 +421,23 @@ static uint32_t svc_map_process_memory(GuestCtx *c) {
     uint32_t res = RES_OUT_OF_MEMORY;
     int fd = slot < 0 ? -1 : memfd_new("somniel-codealias");
     if (fd >= 0 && ftruncate(fd, (off_t)size) == 0 && pwrite(fd, (void *)src, size, 0) == (ssize_t)size) {
-        void *a = mmap((void *)src, size, prot, MAP_SHARED | MAP_FIXED, fd, 0);
-        void *b = mmap((void *)dst, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
-        if ((uint64_t)a == src && (uint64_t)b == dst) {
+        /* dst first and never over a host mapping: the guest picked it from guest_query's view, and replacing whatever
+         * Android has there (ART's heap was hit) corrupts the host. src is guest code, which is ours to remap. */
+        void *b = mmap((void *)dst, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
+        void *a = (uint64_t)b == dst ? mmap((void *)src, size, prot, MAP_SHARED | MAP_FIXED, fd, 0) : MAP_FAILED;
+        if (b != MAP_FAILED && (uint64_t)b != dst) munmap(b, size); /* an old kernel treated NOREPLACE as a hint */
+        if ((uint64_t)b != dst) {
+            guest_host_maps_changed(); /* the guest's view was stale: its next pick sees the host as it is now */
+            som_log("MapProcessMemory: dst 0x%llx (src 0x%llx size 0x%llx) is taken by the host", (unsigned long long)dst,
+                    (unsigned long long)src, (unsigned long long)size);
+            res = RES_INVALID_MEMORY; /* Horizon: InvalidCurrentMemory */
+        } else if ((uint64_t)a == src) {
             g_pa[slot] = (ProcAlias){src, dst, size, fd};
             guest_region_set(dst, size, MT_MAPPED, PERM_R | PERM_W);
             res = RES_OK;
         } else {
             som_log("MapProcessMemory: mmap failed: %s", strerror(errno));
+            munmap((void *)dst, size); /* the view was made: give it back */
         }
     } else if (fd >= 0) {
         som_log("MapProcessMemory: memfd setup failed: %s", strerror(errno));
@@ -438,19 +447,23 @@ static uint32_t svc_map_process_memory(GuestCtx *c) {
     return res;
 }
 
+/* Gives the view back to the host (a PROT_NONE placeholder would block that address for every later pick). Only a
+ * view MapProcessMemory made is unmapped: a guest-supplied address is never trusted to be ours. */
 static uint32_t svc_unmap_process_memory(GuestCtx *c) {
     guest_map_bump();
-    uint64_t dst = c->x[0], size = c->x[3];
-    mmap((void *)dst, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
-    guest_region_clear(dst);
+    uint64_t dst = c->x[0];
+    uint32_t res = RES_INVALID_MEMORY;
     pthread_mutex_lock(&g_pa_lock);
     for (int i = 0; i < 16; i++)
         if (g_pa[i].fd && g_pa[i].dst == dst) { /* the src mapping stays: same pages, now shared */
+            munmap((void *)dst, g_pa[i].size);
+            guest_region_clear(dst);
             close(g_pa[i].fd);
             g_pa[i].fd = 0;
+            res = RES_OK;
         }
     pthread_mutex_unlock(&g_pa_lock);
-    return RES_OK;
+    return res;
 }
 
 /* SetProcessMemoryPermission(process, addr, size, perm) */

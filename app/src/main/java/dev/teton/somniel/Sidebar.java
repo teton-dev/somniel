@@ -488,6 +488,25 @@ final class Sidebar {
 
         mainPage.addView(row("On-screen controls...", v -> showTouch(true)));
 
+        // built-in Engage Touch Mod (TouchMod.java): loaded once at boot, so a change asks for a restart
+        mainPage.addView(check("Touch screen controls", TouchMod.enabled(act), on -> {
+            TouchMod.setEnabled(act, on);
+            dialog()
+                    .setTitle("Restart to apply?")
+                    .setMessage("Touch screen controls are turned " + (on ? "on" : "off") + " when the game starts. "
+                            + "Restart now? Unsaved progress is lost.")
+                    .setNegativeButton("Later", null)
+                    .setPositiveButton("Restart", (d, w) -> act.restartGame())
+                    .show();
+        }));
+        TextView touchModNote = text("Tap menus, list items and map tiles. Tap a unit, then a tile to move it there, "
+                + "or drag it there in one motion; drag over an enemy for the combat forecast. On the map, drag to "
+                + "move the camera, pinch to zoom and twist two fingers to turn it. Fine-tune it in the "
+                + "game's own Settings > Touchscreen. Built on the Engage Touch Mod (CC BY 4.0), with changes.", 12, false);
+        touchModNote.setTextColor(0xFFD2D8E8);
+        touchModNote.setPadding(px(20), 0, px(20), px(10));
+        mainPage.addView(touchModNote);
+
         // dual-screen companion: only listed when the device has a second display (refreshed each time the sidebar opens)
         dualRow = check("Dual-screen companion", true, on -> {
             if (!dualBusy && act.dualScreen() != null) act.dualScreen().setEnabled(on);

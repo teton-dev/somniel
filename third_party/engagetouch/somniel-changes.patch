@@ -1,0 +1,506 @@
+diff --git a/build.sh b/build.sh
+new file mode 100644
+index 0000000..d74eabb
+--- /dev/null
++++ b/build.sh
+@@ -0,0 +1,11 @@
++#!/bin/bash
++# Somniel: build.sh OUT [extra cflags] builds the subsdk8 NSO (OUT is relative to src/) with the ziglang package's clang and
++# lld (pip install ziglang, or set ZIGLANG_PKG to a folder that holds it). Release: bash build.sh ../build/subsdk8
++# Log lines in logcat: bash build.sh ../build/subsdk8_log -DTM_LOG
++set -e; cd "$(dirname "$0")/src"; [ -n "$ZIGLANG_PKG" ] && export PYTHONPATH="$ZIGLANG_PKG"
++O=../build/obj; mkdir -p $O; Z="python -m ziglang"
++CF="$2 --target=aarch64-none-elf -march=armv8-a -O2 -fPIC -ffreestanding -fno-builtin -nostdlib -fno-stack-protector -fvisibility=default -mno-outline-atomics -fno-asynchronous-unwind-tables -ffunction-sections -fno-plt -ffixed-x18 -Wall -Wno-unused-function -Wno-unused-variable"
++$Z clang $CF -c start.S -o $O/start.o
++$Z clang $CF -c main.c -o $O/main.o
++$Z ld.lld -shared -T link.ld --no-undefined-version -z now --hash-style=both $O/start.o $O/main.o -o $O/touchmod.elf --unresolved-symbols=ignore-all -soname subsdk8
++python elf2nso.py $O/touchmod.elf "$1"
+diff --git a/src/core.h b/src/core.h
+index f409cb9..a1f170c 100644
+--- a/src/core.h
++++ b/src/core.h
+@@ -24,7 +24,9 @@ static int g_touch_mode;     // 1 after a touch, 0 after real pad input
+ // Settings -> Touchscreen switch options (opts.h): [0] Tap To Move (0 Normal, 1 Instant, 2 Instant when safe), [1] Tap To Skip
+ // (Battle) (0 Off: drags move the combat camera, 1 On: a tap skips the animation)
+ #define OPT_N 3
+-static int g_opt[OPT_N];
++// defaults (Somniel: Tap To Move starts at 1 Instant, so a picked unit goes where you tap, as in Fire Emblem Heroes)
++static const int k_opt_def[OPT_N]={1,0,0};
++static int g_opt[OPT_N]={1,0,0};
+ #define g_tap_move g_opt[0]
+ #define g_tap_skip g_opt[1]
+ #define g_tile_sel g_opt[2]   // Tile Selection: 0 Normal (the ray hits the terrain as drawn), 1 Flat (a level grid)
+@@ -94,7 +96,7 @@ static void rs_tick(void){ g_rs_x=g_rs_y=0;
+     if(rq_phase==1){ if(rq_cnt-->0){ g_rs_x=rq[rqh].x; g_rs_y=rq[rqh].y; return; } rq_phase=2; rq_cnt=rq[rqh].gap; }
+     if(rq_phase==2){ if(rq_cnt-->0) return; rq_phase=0; rqh=(rqh+1)&15; } } }
+ 
+-#ifdef TM_DEBUG
++#if defined(TM_DEBUG) || defined(TM_LOG)   /* TM_LOG: release build with the [engagetouch] log lines */
+ static int tlog=1;
+ #else
+ static int tlog=0;
+diff --git a/src/main.c b/src/main.c
+index 22af589..70f13fb 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -3,14 +3,11 @@
+ typedef struct { s32 x,y; } Stick;
+ typedef struct { s64 sampling; u64 buttons; Stick l,r; u32 attr; u32 pad; } NpadState;
+ typedef struct { s64 dt; u32 attr; u32 finger; s32 x,y; s32 dx,dy; s32 rot; s32 res; } TouchState;
+-typedef struct { s64 sampling; s32 count; s32 res; TouchState t[1]; } TouchScreenState1;
+ typedef struct { s64 sampling; s32 count; s32 res; TouchState t[16]; } TouchScreenState16;
+ 
+ #define IMPORT(ret,name,alias,...) extern char name[]; typedef ret (*alias##_t)(__VA_ARGS__); static inline alias##_t alias##_p(void){ void*p; asm volatile("adrp %0, :got:" #name "\n ldr %0, [%0, :got_lo12:" #name "]":"=r"(p)); return (alias##_t)p; }
+ IMPORT(void,_ZN2nn3hid21InitializeTouchScreenEv,InitTouch,void)
+-IMPORT(int,_ZN2nn3hid20GetTouchScreenStatesILm1EEEiPNS0_16TouchScreenStateIXT_EEEi,GetTouchN,TouchScreenState1*,int)
+ #define InitTouch InitTouch_p()
+-#define GetTouchN GetTouchN_p()
+ 
+ #include "fs.h"
+ #ifdef TM_DEBUG
+@@ -51,13 +48,16 @@ static void resolve(void){ if(resolved) return; resolved=1;
+   r_touch16=(Touch16Fn)mod_sym("_ZN2nn3hid20GetTouchScreenStatesILm16EEEiPNS0_16TouchScreenStateIXT_EEEi"); }
+ 
+ static int inited; static u32 g_primary=0xffffffff; static u64 g_inject; static int g_hide_touch;
+-static TouchScreenState1 tsh[16]; static s64 last_samp=-1;
++// every finger (multi-touch: battle map pinch / twist, touch.h): the SDK's own GetTouchScreenStates<16>, newest sample first
++static TouchScreenState16 tsh[16]; static s64 last_samp=-1;
+ #ifdef TM_DEBUG
+ // call statistics per (function, npad id): which reads the game really does each frame
+ static u64 hs_n[8][10]; static u32 hs_cnt[8][10]; static u64 hs_btn[8][10];
+ static int id_slot(u32 id){ return id<8 ? (int)id : id==0x10 ? 8 : 9; }
+ static void dbg_ext(const char*p);
+ static int dg_n, dg_i, dg_hold; static float dg_x0, dg_y0, dg_x1, dg_y1;
++// synthetic two-finger gesture: "drag2 ax0 ay0 ax1 ay1 bx0 by0 bx1 by1 n [hold]", finger B joins one sample after A
++static int dg_two; static float dg_bx0, dg_by0, dg_bx1, dg_by1;
+ #endif
+ 
+ #ifdef TM_DEBUG
+@@ -91,14 +91,15 @@ static void frame_tick(void){
+ #endif
+ #ifdef TM_DEBUG
+   if(dg_n>0){   // synthetic drag: "drag x0 y0 x1 y1 n [hold]" (720p), fed to touch_update instead of the touch screen
+-    TouchScreenState1 f; memset(&f,0,sizeof(f)); int tot=dg_n+dg_hold;
+-    if(dg_i<tot){ float t= dg_i>=dg_n ? 1.f : (float)dg_i/(float)(dg_n>1?dg_n-1:1); f.count=1; f.t[0].x=(s32)(dg_x0+(dg_x1-dg_x0)*t); f.t[0].y=(s32)(dg_y0+(dg_y1-dg_y0)*t); }
++    static TouchScreenState16 f; memset(&f,0,sizeof(f)); int tot=dg_n+dg_hold;
++    if(dg_i<tot){ float t= dg_i>=dg_n ? 1.f : (float)dg_i/(float)(dg_n>1?dg_n-1:1); f.count=1; f.t[0].finger=0; f.t[0].x=(s32)(dg_x0+(dg_x1-dg_x0)*t); f.t[0].y=(s32)(dg_y0+(dg_y1-dg_y0)*t);
++      if(dg_two && dg_i>0){ f.count=2; f.t[1].finger=1; f.t[1].x=(s32)(dg_bx0+(dg_bx1-dg_bx0)*t); f.t[1].y=(s32)(dg_by0+(dg_by1-dg_by0)*t); } }
+     touch_update(&f); if(++dg_i>tot) dg_n=0; }
+   else
+ #endif
+-  if(GetTouchN){ int n=GetTouchN(tsh,16); if(n>16) n=16;
++  resolve(); if(r_touch16){ int n=r_touch16(tsh,16); if(n>16) n=16;
+     for(int i=n-1;i>=0;i--) if(tsh[i].sampling>last_samp){ last_samp=tsh[i].sampling; touch_update(&tsh[i]); } }
+-  cursor_pend_frame(); details_frame();  g_inject=q_tick(); rs_tick(); gmap_frame(); cam_frame(); if(g_cam_rs_x||g_cam_rs_y){ g_rs_x=g_cam_rs_x; g_rs_y=g_cam_rs_y; }
++  cursor_pend_frame(); pan_frame(); feh_frame(); feh_drag_frame(); details_frame();  g_inject=q_tick(); rs_tick(); gmap_frame(); cam_frame(); if(g_cam_rs_x||g_cam_rs_y){ g_rs_x=g_cam_rs_x; g_rs_y=g_cam_rs_y; }
+ #ifdef TM_DEBUG
+   g_inject|=cur_inject_dbg;
+ #endif
+@@ -265,7 +266,10 @@ static void dbg_ext(const char*p){
+       os(" rect "); oi((signed char)RD8(e+0x22)); oc(','); oi((signed char)RD8(e+0x23)); oc(' '); oi((signed char)RD8(e+0x24)); oc(','); oi((signed char)RD8(e+0x25));
+       u64 u=RD64(e+0x18); if(u && mem_ok(u)){ u64 pd=RD64(u+0x40); if(pd && mem_ok(pd)){ oc(32); ou16(RD64(pd+0x20)); } } if(e==cur) os(" CUR"); oc(10); } }
+   else if(starts(p,"label")){ p+=5; u64 q=parse_num(&p); os("label "); oi(proc_label(q)); oc('\n'); }
+-  else if(starts(p,"drag")){ p+=4; dg_x0=(float)(s64)parse_num(&p); dg_y0=(float)(s64)parse_num(&p); dg_x1=(float)(s64)parse_num(&p); dg_y1=(float)(s64)parse_num(&p);
++  else if(starts(p,"drag2")){ p+=5; dg_x0=(float)(s64)parse_num(&p); dg_y0=(float)(s64)parse_num(&p); dg_x1=(float)(s64)parse_num(&p); dg_y1=(float)(s64)parse_num(&p);
++    dg_bx0=(float)(s64)parse_num(&p); dg_by0=(float)(s64)parse_num(&p); dg_bx1=(float)(s64)parse_num(&p); dg_by1=(float)(s64)parse_num(&p);
++    dg_n=(int)parse_num(&p); dg_hold=(int)parse_num(&p); dg_i=0; dg_two=1; os("drag2\n"); }
++  else if(starts(p,"drag")){ p+=4; dg_two=0; dg_x0=(float)(s64)parse_num(&p); dg_y0=(float)(s64)parse_num(&p); dg_x1=(float)(s64)parse_num(&p); dg_y1=(float)(s64)parse_num(&p);
+     dg_n=(int)parse_num(&p); dg_hold=(int)parse_num(&p); dg_i=0; os("drag\n"); }
+   else if(starts(p,"toff")){ p+=4; g_tile_off=parse_f(&p); os("ok\n"); }
+   else if(starts(p,"skipkb")){ p+=6; g_skip_kb=(int)parse_num(&p); os("ok\n"); }
+diff --git a/src/map.h b/src/map.h
+index 265501e..f5b9dd8 100644
+--- a/src/map.h
++++ b/src/map.h
+@@ -43,14 +43,18 @@ static float flat_height(void){ u64 im=cell_inst(0x6283f48,0x1c3260); V3 c=curso
+   for(int i=1;i<n;i++){ float t=v[i]; int j=i-1; while(j>=0 && v[j]>t){ v[j+1]=v[j]; j--; } v[j+1]=t; }
+   g_flat_map=im; g_flat_y=v[n/2]; tm_log2("flat ground",(s64)(g_flat_y*100.f),n); return g_flat_y; }
+ // world point under a 720p point: Normal = where the camera ray hits the terrain, else (and Flat) the level ground plane; 0 if missed
+-static int map_unproject(float x,float y,V3*out){ u64 cam=map_cam(); if(!uobj_ok(cam)) return 0;
++// the camera ray under a 720p point: two world points on it (a nearer)
++static void cam_ray(u64 cam,float x,float y,V3*a,V3*b){
+   if(!g_scr_w){ g_scr_w=u_scr_w(); g_scr_h=u_scr_h(); if(g_scr_w<=0){ g_scr_w=1280; g_scr_h=720; } }
+   float sx=x*(float)g_scr_w/1280.f, sy=(720.f-y)*(float)g_scr_h/720.f;
+-  V3 a={sx,sy,1.f}, b={sx,sy,100.f}; a=cam_s2w(cam,a); b=cam_s2w(cam,b);
++  V3 p={sx,sy,1.f}, q={sx,sy,100.f}; *a=cam_s2w(cam,p); *b=cam_s2w(cam,q); }
++// where the ray a->b meets the level plane at height h (in front of the camera)
++static int ray_plane(V3 a,V3 b,float h,V3*out){ float dy=b.y-a.y; if(dy>-1e-6f && dy<1e-6f) return 0; float t=(h-a.y)/dy; if(t<0.f) return 0;
++  out->x=a.x+(b.x-a.x)*t; out->y=h; out->z=a.z+(b.z-a.z)*t; return 1; }
++static int map_unproject(float x,float y,V3*out){ u64 cam=map_cam(); if(!uobj_ok(cam)) return 0; V3 a,b; cam_ray(cam,x,y,&a,&b);
+   if(!g_tile_sel){ V3 d={b.x-a.x,b.y-a.y,b.z-a.z}; float l=d.x*d.x+d.y*d.y+d.z*d.z;
+     if(l>1e-6f){ float il=1.f/__builtin_sqrtf(l); d.x*=il; d.y*=il; d.z*=il; V3 h; if(map_ray(a,d,2000.f,&h)){ *out=h; return 1; } } }
+-  float h=flat_height(), dy=b.y-a.y; if(dy>-1e-6f && dy<1e-6f) return 0; float t=(h-a.y)/dy; if(t<0.f) return 0;
+-  out->x=a.x+(b.x-a.x)*t; out->y=h; out->z=a.z+(b.z-a.z)*t; return 1; }
++  return ray_plane(a,b,flat_height(),out); }
+ // 720p screen point of a tile's centre (at the cursor's height)
+ static int tile_screen(int tx,int tz,float*sx,float*sy){ u64 cam=map_cam(); if(!uobj_ok(cam)) return 0; V3 c=cursor_pos();
+   V3 p={c.x+(float)(tx-cursor_x())*5.f, c.y, c.z+(float)(tz-cursor_z())*5.f}; to720(cam,p,sx,sy); return 1; }
+@@ -84,8 +88,26 @@ static void ip3_hold(u64 ip,V3 p){ *(volatile float*)(ip+0x24)=p.x; *(volatile f
+   *(volatile float*)(ip+0x14)=*(volatile float*)(ip+0x10); *(volatile u8*)(ip+0x21)=1; }
+ static V3 ip3_value(u64 ip){ return ((V3(*)(u64,u64))il_vfn(ip,4))(ip,il_vmi(ip,4)); }
+ static int ip_running(u64 ip){ return RDF(ip+0x14)<RDF(ip+0x10); }
++// ---- one-finger pan (touch.h t_cam 1): the camera is moved, not the cursor ----
++// MapCursor.TickInputMove commits the camera every frame (CommitCameraPosition 0x29b8ff0 -> MapCamera.SetPosition: the cursor, or
++// halfway to the picked unit when it is far), so a pan is an offset on that target, added in SetPositionImpl while the cursor's
++// commit runs (g_in_commit). The cursor, its info and a picked unit's route stay as they are. The offset is kept to the play area
++// (MapImage PlayArea, as tile_in_play) and to what SetPositionImpl itself allows (it is re-read from m_Next), and it ends as soon
++// as the cursor is on another tile (a tap, the d-pad, a unit drag: the camera then glides back to it the game's way) or the battle
++// map's player phase is gone (pan_frame).
++static u64 o_commitpos; static int g_in_commit;
++static int g_pan_on, g_pan_cx, g_pan_cz; static float g_pan_ox, g_pan_oz; static V3 g_pan_base;
++static void pan_clear(void){ if(g_pan_on) tm_log2("pan: cleared",(s64)g_pan_ox,(s64)g_pan_oz); g_pan_on=0; g_pan_ox=g_pan_oz=0.f; }
++static void pan_clamp(float*x,float*z){ u64 im=cell_inst(0x6283f48,0x1c3260); if(!im) return; V3 c=cursor_pos(); int cx=cursor_x(), cz=cursor_z();
++  float x0=c.x+(float)(RDS32(im+0x90)-cx)*5.f, x1=c.x+(float)(RDS32(im+0x98)-cx)*5.f, z0=c.z+(float)(RDS32(im+0x94)-cz)*5.f, z1=c.z+(float)(RDS32(im+0x9c)-cz)*5.f;
++  if(x1<x0 || z1<z0) return; if(*x<x0) *x=x0; if(*x>x1) *x=x1; if(*z<z0) *z=z0; if(*z>z1) *z=z1; }
++static void hk_commitpos(u64 self,float speed,u64 mi){ g_in_commit=1; ((void(*)(u64,float,u64))o_commitpos)(self,speed,mi); g_in_commit=0; }
+ static void hk_setpos(u64 self,float x,float y,float z,float speed,u64 mi){
++  int panned=0;
++  if(g_in_commit && self==g_mapcam){ g_pan_base.x=x; g_pan_base.y=y; g_pan_base.z=z;
++    if(g_pan_on){ if(cursor_x()!=g_pan_cx || cursor_z()!=g_pan_cz) pan_clear(); else { x+=g_pan_ox; z+=g_pan_oz; pan_clamp(&x,&z); panned=1; } } }
+   ((void(*)(u64,float,float,float,float,u64))o_setpos)(self,x,y,z,speed,mi);
++  if(panned){ u64 ip=RD64(self+0x20); if(ip && mem_ok(ip)){ g_pan_ox=RDF(ip+0x30)-g_pan_base.x; g_pan_oz=RDF(ip+0x38)-g_pan_base.z; } }
+   if(!g_glide || self!=g_mapcam) return; u64 ip=RD64(self+0x20); if(!ip || !mem_ok(ip)) return;
+   g_gt.x=RDF(ip+0x30); g_gt.y=RDF(ip+0x34); g_gt.z=RDF(ip+0x38); g_glide_ttl=180; ip3_hold(ip,g_gp); }
+ static float glide_step(float*p,float*v,float t,float dt){ float om=2.f/GLIDE_TIME, x=om*dt, e=1.f/(1.f+x+0.48f*x*x+0.235f*x*x*x);
+@@ -103,6 +125,22 @@ static void hk_camupd(u64 self,u64 mi){ if(self!=g_mapcam){ g_mapcam=self; g_cam
+   if(g_cam_last_ok){ g_cam_vel.x=(c.x-g_cam_last.x)*60.f; g_cam_vel.y=(c.y-g_cam_last.y)*60.f; g_cam_vel.z=(c.z-g_cam_last.z)*60.f; }
+   else g_cam_vel.x=g_cam_vel.y=g_cam_vel.z=0.f;
+   g_cam_last=c; g_cam_last_ok=1; }
++// the ground under a 720p point relative to the ground at the screen centre, on the level plane at height h: the same for every
++// camera position (only the turn / tilt change it), so a pan stays 1:1 with the finger while the camera moves
++static int pan_ground(float x,float y,float h,float*gx,float*gz){ u64 cam=map_cam(); if(!uobj_ok(cam)) return 0; V3 a,b,p,c;
++  cam_ray(cam,x,y,&a,&b); if(!ray_plane(a,b,h,&p)) return 0; cam_ray(cam,640.f,360.f,&a,&b); if(!ray_plane(a,b,h,&c)) return 0;
++  *gx=p.x-c.x; *gz=p.z-c.z; return 1; }
++// a pan starts: the camera's current target is the base until the cursor's next commit
++static int pan_start(void){ u64 c=g_mapcam; if(!c || !mem_ok(c)) return 0; u64 ip=RD64(c+0x20); if(!ip || !mem_ok(ip)) return 0;
++  if(!g_pan_on){ g_pan_base.x=RDF(ip+0x30); g_pan_base.y=RDF(ip+0x34); g_pan_base.z=RDF(ip+0x38); g_pan_ox=g_pan_oz=0.f; }
++  g_pan_on=1; g_pan_cx=cursor_x(); g_pan_cz=cursor_z(); g_glide=0; return 1; }
++// the camera to base + offset at once (MapCamera.SetPosition 0x299a5f0 works out the height and its own limits; held there)
++static void pan_to(float ox,float oz){ u64 c=g_mapcam; if(!g_pan_on || !c || !mem_ok(c)) return; u64 ip=RD64(c+0x20); if(!ip || !mem_ok(ip)) return;
++  float x=g_pan_base.x+ox, z=g_pan_base.z+oz; pan_clamp(&x,&z);
++  ((void(*)(float,float,float,float,u64))M(0x299a5f0))(x,g_pan_base.y,z,0.f,0);
++  V3 t={RDF(ip+0x30),RDF(ip+0x34),RDF(ip+0x38)}; ip3_hold(ip,t); g_pan_ox=t.x-g_pan_base.x; g_pan_oz=t.z-g_pan_base.z; }
++static float pan_height(void){ u64 c=g_mapcam; u64 ip= c && mem_ok(c) ? RD64(c+0x20) : 0; return ip && mem_ok(ip) ? RDF(ip+0x34) : cursor_pos().y; }
++static void pan_frame(void){ if(g_pan_on && !proc_find("MapSequenceHuman") && !proc_find("MapSequenceTargetSelect")) pan_clear(); }
+ // a tapped tile: the game's own glide, unless one is still running (or ours is): then the hand-off, from the camera's current
+ // position and speed
+ static void glide_begin(void){ u64 c=g_mapcam; if(!c || !mem_ok(c)) return; u64 ip=RD64(c+0x20); if(!ip || !mem_ok(ip)) return;
+diff --git a/src/opts.h b/src/opts.h
+index d8d70d2..6f0ac7d 100644
+--- a/src/opts.h
++++ b/src/opts.h
+@@ -140,7 +140,7 @@ static int hk_cfg_bcall(u64 m,u64 mi){ if(m && m==g_cfg_menu && g_cfg_sub){ cfg_
+ // Settings -> X Reset Settings -> Yes (ConfigYesNoDialog.ACall 0x253aef0 invokes the reset handler; the Yes row's own ACall only plays a sound): ours reset too
+ static u64 o_cfg_reset;
+ static int hk_cfg_reset(u64 it,u64 mi){ int r=((int(*)(u64,u64))o_cfg_reset)(it,mi);
+-  for(int k=0;k<OPT_N;k++) g_opt[k]=0; g_cam_sens[0]=g_cam_sens[1]=CAM_SENS_DEF; settings_save();
++  for(int k=0;k<OPT_N;k++) g_opt[k]=k_opt_def[k]; g_cam_sens[0]=g_cam_sens[1]=CAM_SENS_DEF; settings_save();
+   for(int k=0;k<OPT_N;k++) if(g_cfg_opt[k] && mem_ok(g_cfg_opt[k])){ cfg_opt_texts(g_cfg_opt[k],k); ((void(*)(u64,u64))M(0x2537000))(g_cfg_opt[k],0); }
+   for(int a=0;a<2;a++) if(g_cfg_gauge[a] && mem_ok(g_cfg_gauge[a])){ cfg_gauge_update(g_cfg_gauge[a],a); ((void(*)(u64,u64))M(0x2537000))(g_cfg_gauge[a],0); }
+   tm_log2("touchscreen settings reset",0,0); return r; }
+diff --git a/src/screens.h b/src/screens.h
+index 67dc950..5b44ff0 100644
+--- a/src/screens.h
++++ b/src/screens.h
+@@ -42,7 +42,7 @@ static u64 hubcam(void){ u64 c=g_hubcam; if(!c || g_poll-g_hubcam_poll>4 || !uob
+ static u64 g_hubhelp, o_hubhelp_update, g_hubhelp_poll;
+ static void hk_hubhelp_update(u64 self,u64 mi){ g_hubhelp=self; g_hubhelp_poll=g_poll; ((void(*)(u64,u64))o_hubhelp_update)(self,mi); }
+ static void map_hooks_init(void){ o_def_opmode=hook_install(M(0x265b9f0),(u64)&hk_def_opmode); o_tickmove=hook_install(M(0x29c07b0),(u64)&hk_tickmove);
+-  o_setpos=hook_install(M(0x299a6e0),(u64)&hk_setpos); o_camupd=hook_install(M(0x299d1b0),(u64)&hk_camupd);
++  o_setpos=hook_install(M(0x299a6e0),(u64)&hk_setpos); o_camupd=hook_install(M(0x299d1b0),(u64)&hk_camupd); o_commitpos=hook_install(M(0x29b8ff0),(u64)&hk_commitpos);
+   o_hubcam_update=hook_install(M(0x2d7a2b0),(u64)&hk_hubcam_update);
+   o_hubhelp_update=hook_install(M(0x216f4c0),(u64)&hk_hubhelp_update); }
+ static void human_indirect(u64 h){ if(RDS32(h+0xc0)==1) ((void(*)(u64,int,u64))M(0x265baa0))(h,2,0); }
+@@ -64,16 +64,120 @@ static int unitbar_hit(float x,float y){ u64 p=proc_find("UnitInfo"); if(!p || !
+     if(!uw || !mem_ok(uw)) continue; u64 go=RD64(uw+0x18); if(!uobj_ok(go) || !u_active(go)) continue;
+     if(vis_hit(u_go_transform(go),5,x,y)){ tm_log2("unit bar",(s64)x,(s64)y); return 1; } }
+   return 0; }
++static int map_tile_at(float x,float y,int*tx,int*tz);   // below
++// ---- Somniel: Fire Emblem Heroes-style unit control ----
++// A tap on one of your units picks it at once (no hover tap first); with a unit picked, a tap on another of your units picks
++// that one instead (B, then the pick). Dragging from a unit is handled in touch.h (t_cam 9, feh_drag_*).
++// Units: UnitPool.Get(i) 0x1c53f80, Unit +0x50 m_Force (+0x20 m_Type: 0 Player, 1 Enemy), +0xa0 / +0xa1 m_X / m_Z, +0x40
++// PersonData (+0x8c BmapSize: 2 = a 2x2 unit from its tile).
++#define FORCE_PLAYER 0
++#define FORCE_ENEMY 1
++static u64 unit_at(int tx,int tz,int*force,u64 skip){   // skip: the picked unit (its m_X / m_Z follow the cursor)
++
++  for(int i=0;i<250;i++){ u64 u=((u64(*)(int,u64))M(0x1c53f80))(i,0); if(!u || u==skip || !mem_ok(u)) continue; u64 f=RD64(u+0x50); if(!f || !mem_ok(f)) continue;
++    int ft=RDS32(f+0x20); if(ft!=FORCE_PLAYER && ft!=FORCE_ENEMY) continue;   // Ally / Absent / Dead ... are not tapped here
++    int ux=(signed char)RD8(u+0xa0), uz=(signed char)RD8(u+0xa1); u64 pd=RD64(u+0x40); int s= pd && mem_ok(pd) ? RD8(pd+0x8c) : 1; if(s<1) s=1;
++    if(tx>=ux && tx<ux+s && tz>=uz && tz<uz+s){ if(force) *force=ft; return u; } }
++  return 0; }
++// Has this unit acted this phase? Unit +0x10 m_Status (Unit.StatusField: BitField64 +0x10 m_Value), bit 0 Fixed (set when it
++// has acted, cleared by the phase's InitPhaseEnd). Such a unit can't be picked: A on it opens the map menu (End Turn ...).
++static int unit_acted(u64 u){ u64 st=RD64(u+0x10); return st && mem_ok(st) && (RD64(st+0x10)&1); }
++// the unit picked in PickCursorTick (MapMind.get_Unit, as tile_threatened reads it)
++static u64 picked_unit(void){ u64 mind=cell_inst(0x6283f50,0x1c3130); if(!mind) return 0; u64 u=((u64(*)(u64,u64))M(0x1dee2b0))(mind,0); return u && mem_ok(u) ? u : 0; }
++// While a unit is picked its m_X / m_Z follow the cursor; its own tile is MapMind +0x1b / +0x1c m_FirstX / m_FirstZ.
++static int picked_origin_at(int tx,int tz){ u64 mind=cell_inst(0x6283f50,0x1c3130), u=picked_unit(); if(!mind || !u) return 0;
++  int ox=(signed char)RD8(mind+0x1b), oz=(signed char)RD8(mind+0x1c); u64 pd=RD64(u+0x40); int s= pd && mem_ok(pd) ? RD8(pd+0x8c) : 1; if(s<1) s=1;
++  return tx>=ox && tx<ox+s && tz>=oz && tz<oz+s; }
++// pick the unit on (tx, tz) from FreeCursor: the cursor goes there, then A once it is on it (map.h cursor_pend_frame)
++static void feh_pick(int tx,int tz){ if(tx==cursor_x() && tz==cursor_z()){ press(BTN_A); return; } cursor_tap_to(tx,tz); move_confirm_after(tx,tz,1); }
++// a B that drops the picked unit, then this pick once the map is back in FreeCursor (feh_frame)
++static int g_repick, g_repick_x, g_repick_z, g_repick_ttl;
++static void feh_frame(void){ if(!g_repick) return; if(--g_repick_ttl<=0){ g_repick=0; return; }
++  u64 h=proc_find("MapSequenceHuman"); if(!h || proc_sus(h) || proc_label(h)!=1 || q_busy()) return;
++  g_repick=0; tm_log2("feh: repick",g_repick_x,g_repick_z); feh_pick(g_repick_x,g_repick_z); }
++
+ static int map_tap(u64 h,float x,float y){ if(unitbar_hit(x,y)){ details_at(x,y,BTN_X); return 1; }   // X Details on the tapped element
+   V3 w; if(!map_unproject(x,y,&w)) return 0; human_indirect(h);
+   int cx=cursor_x(), cz=cursor_z(); V3 c=cursor_pos();
+   int tx=cx+ifloor((w.x-c.x)/TILE+g_tile_off), tz=cz+ifloor((w.z-c.z)/TILE+g_tile_off); tm_log2("map tile",tx,tz);
+-  if(tx==cx && tz==cz){ press(BTN_A); return 1; }
+   if(!tile_in_play(tx,tz)){ tm_log2("map tile off the play area",tx,tz); return 1; }   // never MapCursor.Set outside it (aborts)
++  int lb=proc_label(h), ft=-1; u64 u=unit_at(tx,tz,&ft, lb==4 ? picked_unit() : 0);
++  if(u && ft==FORCE_PLAYER && unit_acted(u)){   // one of yours that has acted: only the cursor goes there (its info shows)
++    tm_log2("feh: unit has acted, cursor only",tx,tz); if(tx!=cx || tz!=cz) cursor_tap_to(tx,tz); return 1; }
++  if(lb==1 && u && ft==FORCE_PLAYER){ tm_log2("feh: pick",tx,tz); feh_pick(tx,tz); return 1; }   // FreeCursor: your unit is picked at once
++  if(lb==4 && u && ft==FORCE_PLAYER){   // another of your units while one is picked: switch to it
++    tm_log2("feh: switch unit",tx,tz); press(BTN_B); g_repick=1; g_repick_x=tx; g_repick_z=tz; g_repick_ttl=60; return 1; }
++  if(tx==cx && tz==cz){ press(BTN_A); return 1; }
+   cursor_tap_to(tx,tz);   // set inside MapCursor.TickMove: the cursor tick refreshes portrait, terrain, route, danger ... (map.h)
+-  if(proc_label(h)==4 && g_tap_move) move_confirm_after(tx,tz,g_tap_move);   // choosing a destination: Tap To Move
++  if(lb==4 && g_tap_move) move_confirm_after(tx,tz,g_tap_move);   // choosing a destination: Tap To Move
+   return 1; }
+ 
++// ---- Somniel: drag a unit (touch.h t_cam 9) ----
++// Touch down on one of your units (FreeCursor) or on the picked unit (PickCursorTick) and drag: the unit is picked, the cursor
++// and its route follow the finger tile by tile, and lifting the finger moves the unit there (A). Lifting it back on the unit's
++// own tile drops the pick (B). Dragging over an enemy confirms there at once (A): the game opens the attack forecast, as it does
++// for A on an enemy in reach; an enemy out of reach changes nothing and the drag goes on. Dragging off the enemy again, past
++// a grace margin around its tile(s), cancels the forecast (B) and the drag goes on from where the finger is; lifting on the
++// enemy leaves the forecast open.
++enum { FD_NONE, FD_PICKING, FD_ACTIVE, FD_FORECAST, FD_BACK, FD_DONE };
++#define FD_GRACE 0.35f   // tiles past the enemy's edge the finger may stray before the forecast is cancelled
++static int g_fd, g_fd_ttl, g_fd_ox, g_fd_oz, g_fd_lx, g_fd_lz, g_fd_ex, g_fd_ez, g_fd_ewait, g_fd_lift;
++static float g_fd_fx, g_fd_fy;            // the finger's latest position (720p)
++static u64 g_fd_eu;                       // the enemy the drag last confirmed on (0: none since the finger left one)
++// The finger where the cursor last followed it (720p). The camera follows the cursor, so a still finger near the screen's
++// edge sits over a new tile every frame as the map scrolls; the cursor only follows the finger again once the finger itself
++// has moved FD_STILL_PX from there, and a lift that close keeps the cursor's tile.
++#define FD_STILL_PX 10.f
++static float g_fd_mx, g_fd_my;
++static int fd_finger_moved(float x,float y){ float dx=x-g_fd_mx, dy=y-g_fd_my; return dx*dx+dy*dy>FD_STILL_PX*FD_STILL_PX; }
++// The enemy on screen when the finger reached it (720p): its centre and the cancel radius. Screen space, not world: the
++// forecast moves the camera, so the world point under a still finger moves off the enemy
++static float g_fd_esx, g_fd_esy, g_fd_er;
++static u64 feh_human(void){ u64 h=proc_find("MapSequenceHuman"); return h && !proc_sus(h) && !g_menu && !help_active() ? h : 0; }
++static int feh_drag_start(float x,float y){ u64 h=feh_human(); int tx,tz,ft=-1; if(!h || !map_tile_at(x,y,&tx,&tz)) return 0;
++  int lb=proc_label(h);
++  if(lb==4){ if(!picked_origin_at(tx,tz)) return 0; }   // only the picked unit, on its own tile
++  else if(lb==1){ u64 u=unit_at(tx,tz,&ft,0); if(!u || ft!=FORCE_PLAYER || unit_acted(u)) return 0; }   // acted: a camera drag
++  else return 0;
++  g_fd_ox=g_fd_lx=tx; g_fd_oz=g_fd_lz=tz; g_fd_ex=g_fd_ez=-999; g_fd_eu=0; g_fd_ewait=0; g_fd_lift=0; g_fd_fx=g_fd_mx=x; g_fd_fy=g_fd_my=y; human_indirect(h);
++  if(lb==4){ g_mv_wait=0; g_fd=FD_ACTIVE; tm_log2("feh drag: picked unit",tx,tz); return 1; }
++  feh_pick(tx,tz); g_fd=FD_PICKING; g_fd_ttl=45; tm_log2("feh drag: pick",tx,tz); return 1; }
++// one call per new touch sample while the finger is down (touch.h), plus feh_drag_frame each frame for the waits
++static void feh_drag_move(float x,float y){ g_fd_fx=x; g_fd_fy=y;
++  if(g_fd==FD_FORECAST){ float dx=x-g_fd_esx, dy=y-g_fd_esy; if(dx*dx+dy*dy<=g_fd_er*g_fd_er) return;   // still on the enemy (or within the grace margin)
++    g_fd=FD_BACK; g_fd_ttl=60; g_mv_wait=0; press(BTN_B); tm_log2("feh drag: off the enemy, cancel forecast",g_fd_ex,g_fd_ez); return; }
++  u64 h=feh_human(); if(!h || g_fd!=FD_ACTIVE) return; if(proc_label(h)!=4 || g_fd_ewait>0) return;
++  if(g_fd_lx!=-999 && !fd_finger_moved(x,y)) return;   // -999: just back from a forecast, follow the finger at once
++  int tx,tz; if(!map_tile_at(x,y,&tx,&tz)) return; g_fd_mx=x; g_fd_my=y; if(tx==g_fd_lx && tz==g_fd_lz) return;
++  g_fd_lx=tx; g_fd_lz=tz; cursor_tap_to(tx,tz);
++  int ft=-1; u64 u=unit_at(tx,tz,&ft,0);
++  if(!u || ft!=FORCE_ENEMY) g_fd_eu=0;   // off every enemy: the next one entered (or this one again) counts
++  else if(u!=g_fd_eu){
++    int ux=(signed char)RD8(u+0xa0), uz=(signed char)RD8(u+0xa1); u64 pd=RD64(u+0x40); int sz= pd && mem_ok(pd) ? RD8(pd+0x8c) : 1; if(sz<1) sz=1;
++    float ax,ay,bx,by;   // centre of its first and last tile; one tile's size on screen from the first and its neighbour
++    if(tile_screen(ux,uz,&ax,&ay) && tile_screen(ux+sz-1,uz+sz-1,&bx,&by)){ float tx1,ty1; tile_screen(ux+1,uz,&tx1,&ty1);
++      float t=__builtin_sqrtf((tx1-ax)*(tx1-ax)+(ty1-ay)*(ty1-ay)); g_fd_esx=(ax+bx)*0.5f; g_fd_esy=(ay+by)*0.5f; g_fd_er=((float)sz*0.5f+FD_GRACE)*t; }
++    else { g_fd_esx=x; g_fd_esy=y; g_fd_er=60.f; }
++    g_fd_eu=u; g_fd_ex=tx; g_fd_ez=tz; g_fd_ewait=30; move_confirm_after(tx,tz,1); tm_log2("feh drag: over enemy",tx,tz); } }
++static void feh_drag_end(float x,float y);
++static void feh_drag_frame(void){ if(g_fd==FD_NONE || g_fd==FD_DONE || g_fd==FD_FORECAST) return;
++  if(g_fd==FD_BACK){ u64 h=feh_human(); if(h && proc_label(h)==4 && !q_busy()){   // back in the move choice: the drag goes on
++      g_fd=FD_ACTIVE; g_fd_ewait=0; g_fd_lx=g_fd_lz=-999;   // g_fd_eu kept: this enemy opens again only after the finger left it g_mv_wait=0; tm_log2("feh drag: forecast closed, go on",0,0);
++      if(g_fd_lift){ g_fd_lift=0; feh_drag_end(g_fd_fx,g_fd_fy); } else feh_drag_move(g_fd_fx,g_fd_fy); }
++    else if(--g_fd_ttl<=0){ g_fd=FD_NONE; tm_log2("feh drag: forecast did not close",0,0); } return; }
++  u64 h=feh_human(); if(!h){ if(g_fd_ewait){ g_fd=FD_FORECAST; g_fd_ewait=0; tm_log2("feh drag: forecast",g_fd_ex,g_fd_ez); } return; }
++  int lb=proc_label(h);
++  if(g_fd==FD_PICKING){ if(lb==4){ g_fd=FD_ACTIVE; g_mv_wait=0; tm_log2("feh drag: picked",0,0); } else if(--g_fd_ttl<=0){ g_fd=FD_NONE; tm_log2("feh drag: no pick",0,0); } return; }
++  if(g_fd_ewait>0){ if(lb!=4){ g_fd=FD_FORECAST; g_fd_ewait=0; tm_log2("feh drag: forecast",g_fd_ex,g_fd_ez); return; }   // A on the enemy took effect
++    if(--g_fd_ewait==0) tm_log2("feh drag: enemy out of reach, go on",g_fd_ex,g_fd_ez); } }
++static void feh_drag_end(float x,float y){ g_fd_fx=x; g_fd_fy=y;
++  if(g_fd==FD_BACK){ g_fd_lift=1; return; }   // the forecast is closing: the unit goes where the finger lifted once it has
++  u64 h=feh_human(); int st=g_fd; g_fd=FD_NONE; if(!h || st!=FD_ACTIVE || proc_label(h)!=4 || g_fd_ewait>0) return;
++  int tx=g_fd_lx, tz=g_fd_lz; int nx,nz; if((g_fd_lx==-999 || fd_finger_moved(x,y)) && map_tile_at(x,y,&nx,&nz)){ tx=nx; tz=nz; }
++  if(tx==g_fd_ox && tz==g_fd_oz){ tm_log2("feh drag: back on the unit, drop",tx,tz); g_mv_wait=0; press(BTN_B); return; }
++  if(tx!=cursor_x() || tz!=cursor_z()) cursor_tap_to(tx,tz);
++  tm_log2("feh drag: go",tx,tz); move_confirm_after(tx,tz,1); }
++
+ // ---- attack / staff / item target selection (App.MapSequenceTargetSelect) ----
+ // MapTarget singleton: the shared SingletonClass<T>.get_Instance at main+0x1c4560 with the MethodInfo in slot main+0x6284fb0
+ // (what ChangeToNextTarget uses); +0x38 m_DataSet. DataSet.IndexOf(x, z) 0x1e422e0, get_Item(i) 0x1e42150.
+diff --git a/src/touch.h b/src/touch.h
+index f35e93d..5fe4841 100644
+--- a/src/touch.h
++++ b/src/touch.h
+@@ -12,25 +12,25 @@ static void on_tap(float x,float y){
+   screen_tap(x,y);
+ }
+ 
+-// ---- battle map camera: a vertical drag tilts it (the right stick's y: down = higher / farther, up = lower / closer; its analog
+-// x does nothing, the turn reads the stick's digital direction bits, see CAM_YAW_STEP). App.MapCursor (singleton: get_Instance 0x211820 with the MethodInfo in the cell at main+0x629a8b8)
+-// +0x40 m_Rotate.x = the tilt in degrees (53 default); GetCameraTiltMin / Max 0x29aa1d0 / 0x29aa270 (GameParam floats).
+-// The tilt follows the finger: target = tilt at the start - 0.12 deg per px past a 30 px dead zone (drag down = lower / closer,
+-// drag up = more overhead, as in Three Houses where dragging down lowers the camera),
+-// the stick is driven towards it each frame (proportional, full deflection from 8 degrees off).
+-// A horizontal drag turns it (MapCursor.TickInputRotate 0x29b9470: one step of m_Rotate.y (+0x44) per StickRLeft / StickRRight
+-// press edge, GameParam-clamped to +-30 degrees, so: left / centre / right). As in Three Houses every 128 px of horizontal drag
+-// is one push. The camera orbits the cursor at the screen centre: StickRRight (+30) moves the ground below the centre right and
+-// the ground beyond it left, so the point under the finger follows it like a turntable: a drag that starts in the lower half
+-// pushes the stick the finger's way, one in the upper half the other way.
++// ---- battle map camera (map_cam_ok): one finger pans, two fingers pinch (zoom) and twist (turn) ----
++// Pan (t_cam 1): a drag that doesn't start on one of your units moves the camera, not the cursor: the ground that was under the
++// finger stays under it (map.h pan_*: an offset on the camera's own target; the cursor, its info and a picked unit's route stay
++// as they are, and the offset ends once the cursor moves to another tile).
++// Pinch / twist (t_cam 10): a second finger on the battle map. App.MapCursor (singleton: get_Instance 0x211820 with the
++// MethodInfo in the cell at main+0x629a8b8) +0x40 m_Rotate.x is the tilt in degrees (53 default; GetCameraTiltMin / Max
++// 0x29aa1d0 / 0x29aa270, GameParam floats), and the game ties the distance to it (GetCameraDistanceMode / GetCameraTiltRate):
++// lower = closer. A pinch sets a tilt target, CAM_PINCH_GAIN degrees per px of change in the fingers' distance (spreading =
++// lower / closer), and the right stick's y is driven towards it each frame (cam_drive: proportional, full deflection from 8
++// degrees off). A twist turns the camera: +0x44 m_Rotate.y written directly and committed (CommitCameraRotate 0x29ba590), so
++// it follows the fingers smoothly instead of the stick's whole steps (TickInputRotate 0x29b9470), within the game's own limit
++// (cam_yaw_limit). Each starts past its own dead zone and is re-based there, so a pinch doesn't turn and a twist doesn't zoom.
+ #define FISH_STICK_PX 80.f
+ #define FISH_DEAD 12.f
+-#define CAM_DEAD 30.f
+-#define CAM_GAIN 0.12f
+-#define CAM_YAW_STEP 128.f    // as in Three Houses (the user had it at 17% of the width on 2026-11-11, then asked for this back)
+-#define BTN_RS_LEFT (1ul<<20)
+-#define BTN_RS_RIGHT (1ul<<22)
+-static int t_cam_steps, t_cam_ysign;
++#define CAM_DEAD 30.f          // one-finger travel before a pan starts (a tap's limit)
++#define CAM_PINCH_GAIN 0.12f   // degrees of tilt per px (the rate the old vertical drag had)
++#define CAM_PINCH_DEAD 24.f    // px of change in the fingers' distance
++#define CAM_TWIST_DEAD 8.f     // degrees of turn between the fingers
++#define CAM_TWIST_SIGN 1.f     // the turn's direction against the fingers' (screen y points down)
+ static int t_cam; static float t_cam_tilt0, t_cam_target; static s32 g_cam_rs_y;
+ // ring polishing (screens.h ring_rotate): a drag turns the ring with the finger, RING_GAIN x RotateSpeed (5) = 0.5 degrees per px
+ #define RING_GAIN 0.1f
+@@ -42,6 +42,17 @@ static float t_sdx, t_sdy;
+ static u64 map_cursor_inst(void){ u64 cell=RD64(M(0x629a8b8)); if(!cell || !mem_ok(cell)) return 0; u64 mi=RD64(cell); if(!mi || (mi&1) || !mem_ok(mi)) return 0;
+   u64 c=((u64(*)(u64))M(0x211820))(mi); return c && mem_ok(c) ? c : 0; }
+ static int cam_tilt(float*t){ u64 c=map_cursor_inst(); if(!c) return 0; *t=*(volatile float*)(c+0x40); return 1; }
++static float yaw_get(void){ u64 c=map_cursor_inst(); return c ? RDF(c+0x44) : 0.f; }
++static void yaw_set(float y){ u64 c=map_cursor_inst(); if(!c) return; *(volatile float*)(c+0x44)=y; ((void(*)(u64,u64))M(0x29ba590))(c,0); }
++// the game's own turn limit: TickInputRotate steps m_Rotate.y by a GameParam float and clamps it to +-that float when a
++// GameParam bool is set (GetFloat 0x2280d40 / GetBool 0x2280b20 of the string literals behind the cells at main+0x62c3b78 /
++// 0x62c3b68, filled once the turn code has run); 0 until then
++static int cam_yaw_limit(float*lim){ u64 cf=RD64(M(0x62c3b78)), cb=RD64(M(0x62c3b68)); if(!cf || !cb || !mem_ok(cf) || !mem_ok(cb)) return 0;
++  u64 sf=RD64(cf), sb=RD64(cb); if(!sf || !sb || (sf&1) || (sb&1) || !mem_ok(sf) || !mem_ok(sb)) return 0;
++  float v=((float(*)(u64,u64))M(0x2280d40))(sf,0); if(!(v>0.f)) return 0;
++  *lim= (((int(*)(u64,u64))M(0x2280b20))(sb,0)&1) ? v : 360.f; return 1; }
++static float f_atan2d(float y,float x){ return ((float(*)(float,float,u64))M(0x32df150))(y,x,0)*57.29578f; }   // Mathf.Atan2, degrees
++static float ang_diff(float a,float b){ float d=a-b; while(d>180.f) d-=360.f; while(d<-180.f) d+=360.f; return d; }
+ // the battle map has the input with nothing over it: free cursor / unit picked / target select, no menu, no Details
+ static int map_cam_ok(void){ if(g_menu || help_active()) return 0; u64 p;
+   if((p=proc_find("MapSequenceTargetSelect")) && !proc_sus(p)) return 1;
+@@ -77,8 +88,31 @@ static void hub_drag(float x,float y){ u64 c=hubcam(); if(!c) return; float dx=x
+ // free roam only: the Somniel / explore field's own sequence running (not suspended under an arena bout, a shop, ...)
+ static int hub_cam_ok(void){ u64 h; return !g_menu && !help_active() && hubcam() && (h=proc_find("HubSequence")) && !proc_sus(h); }
+ 
++// fingers by id (a lifted finger's slot is taken by the next one): t_fid the first, t_fid2 the second of a pinch / twist
++static s32 t_fid, t_fid2; static int t_wait_up, t_pinch, t_twist; static float t_pd0, t_pa0, t_yaw0, t_yaw_lim;
++static float t_pan_gx, t_pan_gz, t_pan_ox, t_pan_oz, t_pan_h;
++// a pan starts here, or goes on from here after a pinch / twist (re-anchored: the turn / tilt may have changed)
++static int pan_begin(float x,float y){ if(!pan_start()) return 0; t_pan_h=pan_height(); if(!pan_ground(x,y,t_pan_h,&t_pan_gx,&t_pan_gz)) return 0;
++  t_pan_ox=g_pan_ox; t_pan_oz=g_pan_oz; t_cam=1; return 1; }
++static void pan_move(float x,float y){ float gx,gz; if(pan_ground(x,y,t_pan_h,&gx,&gz)) pan_to(t_pan_ox+t_pan_gx-gx,t_pan_oz+t_pan_gz-gz); }
++static TouchState*t_find(TouchScreenState16*ts,int n,s32 id){ for(int i=0;i<n;i++) if((s32)ts->t[i].finger==id) return &ts->t[i]; return 0; }
++static TouchState*t_other(TouchScreenState16*ts,int n){ for(int i=0;i<n;i++) if((s32)ts->t[i].finger!=t_fid && (ts->t[i].x || ts->t[i].y)) return &ts->t[i]; return 0; }
++static int two_begin(float x,float y,TouchState*q){ if(!cam_tilt(&t_cam_tilt0)) return 0;
++  float dx=(float)q->x-x, dy=(float)q->y-y; t_pd0=f_sqrt(dx*dx+dy*dy); t_pa0=f_atan2d(dy,dx);
++  t_cam=10; t_fid2=(s32)q->finger; t_pinch=t_twist=0; t_cam_target=t_cam_tilt0; tm_log2("map camera: two fingers",(s64)t_pd0,(s64)t_pa0); return 1; }
++static void two_move(float x,float y,TouchState*q){ if(!q->x && !q->y) return;   // off screen: as it was
++  float dx=(float)q->x-x, dy=(float)q->y-y, d=f_sqrt(dx*dx+dy*dy), a=f_atan2d(dy,dx);
++  if(!t_pinch && (d-t_pd0>CAM_PINCH_DEAD || t_pd0-d>CAM_PINCH_DEAD) && cam_tilt(&t_cam_tilt0)){ t_pinch=1; t_pd0=d; tm_log2("map camera: pinch",(s64)t_cam_tilt0,(s64)d); }
++  if(t_pinch){ float t=t_cam_tilt0-(d-t_pd0)*CAM_PINCH_GAIN;
++    float lo=((float(*)(u64))M(0x29aa1d0))(0), hi=((float(*)(u64))M(0x29aa270))(0); if(hi>lo){ if(t<lo) t=lo; if(t>hi) t=hi; }
++    t_cam_target=t; }
++  if(!t_twist){ float da=ang_diff(a,t_pa0); if((da>CAM_TWIST_DEAD || da<-CAM_TWIST_DEAD) && cam_yaw_limit(&t_yaw_lim)){
++      t_twist=1; t_pa0=a; t_yaw0=yaw_get(); tm_log2("map camera: twist",(s64)t_yaw0,(s64)t_yaw_lim); } }
++  if(t_twist){ float y=t_yaw0+CAM_TWIST_SIGN*ang_diff(a,t_pa0); if(y>t_yaw_lim) y=t_yaw_lim; if(y<-t_yaw_lim) y=-t_yaw_lim;
++    float c=yaw_get(); if(y-c>0.05f || c-y>0.05f) yaw_set(y); } }
++
+ static void cam_frame(void){ g_cam_rs_x=g_cam_rs_y=0; if(!t_cam) return;
+-  if(t_cam==1){ float cur; if(!cam_tilt(&cur)) return; g_cam_rs_y=(s32)(-cam_drive(t_cam_target-cur,8.f)*32000.f); return; }
++  if(t_cam==10){ float cur; if(!t_pinch || !cam_tilt(&cur)) return; g_cam_rs_y=(s32)(-cam_drive(t_cam_target-cur,8.f)*32000.f); return; }
+   if(t_cam==3) return;   // ring polishing: the drag turns the ring itself (touch_update)
+   if(t_cam==4){ float sx=t_sdx*STICK_DRAG_GAIN, sy=t_sdy*STICK_DRAG_GAIN; t_sdx=t_sdy=0.f;   // Sommie colour screen: "Control Camera"
+     if(sx>1.f) sx=1.f; if(sx<-1.f) sx=-1.f; if(sy>1.f) sy=1.f; if(sy<-1.f) sy=-1.f;
+@@ -107,17 +141,34 @@ static int fish_ok(void){ u64 f; return !g_menu && (f=proc_find("FishingGameSequ
+ // waits for that before following; lifting the finger in Stamp (0) / HoldHand (1) mode presses A (stamps / puts the stamp down)
+ static int t_stamp_wait;
+ static u64 stamp_proc(void){ u64 p=proc_find("ProfileCardStampMenu"); return p && !proc_sus(p) ? p : 0; }
+-static void touch_update(TouchScreenState1*ts){
+-  if(ts->count>0){
+-    float x=(float)ts->t[0].x, y=(float)ts->t[0].y;
+-    if(!t_down){ g_touch_mode=1; t_down=1; t_settle=2; t_swiped=0; t_cam=0; t_held=0; t_hold_off=0; t_p0=g_poll; t_x0=t_x=t_sx=x; t_y0=t_y=t_sy=y; return; }
++static void touch_release(void);
++// the touch ends without being a tap (and without ending a unit drag: nothing to end): nothing more until every finger is up
++static void touch_abort(void){ t_down=0; g_hold=0; t_cam=0; g_cam_rs_x=g_cam_rs_y=0; t_wait_up=1; }
++static void touch_update(TouchScreenState16*ts){
++  int n=ts->count; if(n<0) n=0; if(n>16) n=16;
++  if(t_wait_up){ if(!n) t_wait_up=0; return; }
++  if(n>0){
++    TouchState*p= t_down ? t_find(ts,n,t_fid) : &ts->t[0];
++    if(!p){   // the first finger lifted while another is down: the pinch / twist goes on as a pan with the other; else it ends here
++      TouchState*q= t_cam==10 ? t_find(ts,n,t_fid2) : 0;
++      if(q){ t_fid=t_fid2; t_cam=0; if(!(q->x || q->y) || !pan_begin((float)q->x,(float)q->y)) touch_abort(); else { t_x=(float)q->x; t_y=(float)q->y; } return; }
++      touch_release(); t_wait_up=1; return; }
++    float x=(float)p->x, y=(float)p->y;
++    if(!t_down){ t_fid=(s32)p->finger; g_touch_mode=1; t_down=1; t_settle=2; t_swiped=0; t_cam=0; t_held=0; t_hold_off=0; t_p0=g_poll; t_x0=t_x=t_sx=x; t_y0=t_y=t_sy=y; return; }
+     if(!t_hold_off){ if(hold_a_ok()){ if(!t_held) tm_log2("hold A",0,0); t_held=1; g_hold=BTN_A; } else if(t_held){ t_hold_off=1; g_hold=0; tm_log2("hold A: off",0,0); } }
+     if(t_settle>0){ t_settle--; t_x0=t_x=t_sx=x; t_y0=t_y=t_sy=y; return; }
+     if(x==0.f && y==0.f){ x=t_x; y=t_y; }   // dragged off screen: still held, reported at (0,0)
+     t_x=x; t_y=y;
++    // battle map: a second finger pinches / twists (not during a unit drag); when it lifts, the first one pans from where it is
++    if(t_cam==10){ TouchState*q=t_find(ts,n,t_fid2); if(q) two_move(x,y,q); else { t_cam=0; if(!pan_begin(x,y)) touch_abort(); } return; }
++    if(n>=2 && !g_menu && (t_cam==0 || t_cam==1) && map_cam_ok()){ TouchState*q=t_other(ts,n); if(q && two_begin(x,y,q)) return; }
+     if(!g_menu){ float dx=x-t_x0, dy=y-t_y0;
+-      if(!t_cam && dx*dx+dy*dy>CAM_DEAD*CAM_DEAD && map_cam_ok() && cam_tilt(&t_cam_tilt0)){
+-        t_cam=1; t_cam_target=t_cam_tilt0; t_cam_steps=0; t_cam_ysign= t_y0>=360.f ? 1 : -1; tm_log2("map camera",(s64)t_cam_tilt0,0); }
++      // Somniel: a drag that starts on one of your units moves that unit (screens.h feh_drag_*), not the camera. Same distance
++      // as a tap's limit (30 px), so a tap that wobbles stays a tap
++      if(!t_cam && dx*dx+dy*dy>30.f*30.f && feh_drag_start(t_x0,t_y0)) t_cam=9;
++      if(t_cam==9){ feh_drag_move(x,y); return; }
++      if(!t_cam && dx*dx+dy*dy>CAM_DEAD*CAM_DEAD && map_cam_ok() && pan_begin(t_x0,t_y0)) tm_log2("map pan",(s64)t_x0,(s64)t_y0);
++      if(t_cam==1){ pan_move(x,y); return; }
+       if(!t_cam && dx*dx+dy*dy>FISH_DEAD*FISH_DEAD && fish_ok()){ t_cam=6; tm_log2("fishing stick",0,0); }
+       if(t_cam==6) return;
+       { u64 sp; if(!t_cam && dx*dx+dy*dy>HUB_DEAD*HUB_DEAD && (sp=stamp_proc()) && stamp_on_card(sp,t_x0,t_y0)){
+@@ -144,12 +195,6 @@ static void touch_update(TouchScreenState1*ts){
+       if(t_cam==7){ u64 fc=proc_find("GmapFreeCameraSequence"); if(fc && !proc_sus(fc)){ t_cam=5; t_rx=x; t_ry=y; t_sdx=t_sdy=0.f; } return; }
+       if(!t_cam && dx*dx+dy*dy>HUB_DEAD*HUB_DEAD && ring_clean_seq()){ t_cam=3; t_rx=t_x0; t_ry=t_y0; tm_log2("ring turn",0,0); }
+       if(t_cam==3){ ring_rotate((x-t_rx)*RING_GAIN,(t_ry-y)*RING_GAIN); t_rx=x; t_ry=y; return; }
+-      if(t_cam==1){ int st=(int)(dx/CAM_YAW_STEP);   // whole CAM_YAW_STEP px steps of horizontal travel (truncated towards 0)
+-        while(st>t_cam_steps){ q_push(t_cam_ysign>0 ? BTN_RS_RIGHT : BTN_RS_LEFT,2,4); t_cam_steps++; tm_log2("map yaw",t_cam_ysign,t_cam_steps); }
+-        while(st<t_cam_steps){ q_push(t_cam_ysign>0 ? BTN_RS_LEFT : BTN_RS_RIGHT,2,4); t_cam_steps--; tm_log2("map yaw",-t_cam_ysign,t_cam_steps); }
+-        float d= dy>CAM_DEAD ? dy-CAM_DEAD : dy<-CAM_DEAD ? dy+CAM_DEAD : 0.f; float t=t_cam_tilt0-d*CAM_GAIN;
+-        float lo=((float(*)(u64))M(0x29aa1d0))(0), hi=((float(*)(u64))M(0x29aa270))(0); if(hi>lo){ if(t<lo) t=lo; if(t>hi) t=hi; }
+-        t_cam_target=t; return; }
+       if(t_cam==2){ hub_drag(x,y); return; } }
+     // Sommie Dress Up (MascotCustomizeMenu, MascotAccChangeMenu: "R Control Camera"): a drag that starts off the list drives the
+     // right stick like the colour screen (t_cam 4)
+@@ -176,13 +221,15 @@ static void touch_update(TouchScreenState1*ts){
+       else if(dy<=-SWIPE_Y){ if(t_pred>0){ q_push(BTN_U,1,1); t_pred--; } t_sy-=SWIPE_Y; t_swiped=1; }
+       else if(dx>=SWIPE_X){ q_push(BTN_R,1,1); t_sx+=SWIPE_X; t_swiped=1; }
+       else if(dx<=-SWIPE_X){ q_push(BTN_L,1,1); t_sx-=SWIPE_X; t_swiped=1; } }
+-  } else if(t_down){
++  } else if(t_down) touch_release();
++}
++static void touch_release(void){
+     t_down=0; g_hold=0;
+     if(t_held && t_hold_off){ t_cam=0; g_cam_rs_x=g_cam_rs_y=0; return; }   // the hold outlived its screen: not a tap
+     if(t_cam==8){ u64 sp=stamp_proc(); int md= sp ? RDS32(sp+0xc8) : -1;
+       if(md==0 || md==1){ stamp_goto(sp,t_x,t_y); press(BTN_A); } tm_log2("stamp drag: lift, mode",md,0); }
++    if(t_cam==9){ feh_drag_end(t_x,t_y); t_cam=0; return; }   // Somniel: a unit drag ends where the finger lifts
+     if(t_cam){ if(t_cam==6) g_ls_x=g_ls_y=0; t_cam=0; g_cam_rs_x=g_cam_rs_y=0; return; }   // a camera drag is not a tap
+     float dx=t_x-t_x0, dy=t_y-t_y0;
+     if(!t_swiped && dx*dx+dy*dy<30.f*30.f){ int held= q_phase==1 && q_cur; q_clear(); if(held) q_push(0,1,1); on_tap(t_x,t_y); }
+-  }
+ }

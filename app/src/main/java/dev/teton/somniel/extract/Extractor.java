@@ -8,7 +8,9 @@ import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Builds the game data Somniel runs from out of the user's own files: the Engage base game NSP, the 2.0 update NSP and
@@ -36,15 +38,14 @@ public final class Extractor {
 
         p.update("Reading the game files", 0, 0);
         Pfs0 base = new Pfs0(baseNsp), upd = new Pfs0(updateNsp);
-        final Map<String, byte[]> tickets = new HashMap<>();
-        readTickets(base, tickets);
-        readTickets(upd, tickets);
+        Tickets baseTik = readTickets(base), updTik = readTickets(upd);
         Nca.TitleKeys tk = rid -> {
-            byte[] t = tickets.get(rid);
+            byte[] t = baseTik.keys.get(rid);
+            if (t == null) t = updTik.keys.get(rid);
             return t != null ? t : keys.find(rid);
         };
-        Nca baseProg = findProgram(base, keys, tk, "base game");
-        Nca updProg = findProgram(upd, keys, tk, "update");
+        Nca baseProg = findProgram(base, baseTik, keys, tk, "base game");
+        Nca updProg = findProgram(upd, updTik, keys, tk, "update");
 
         // exefs: from the update's program NCA (section 0)
         File exefsPart = new File(outDir, "exefs.part");
@@ -113,13 +114,15 @@ public final class Extractor {
             (byte) 0x84, 0x7b, 0x5e, 0x0f, (byte) 0x93, 0x5d, (byte) 0x94, (byte) 0x88,
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 
-    private static Nca findProgram(Pfs0 nsp, Keys keys, Nca.TitleKeys tk, String what) throws IOException {
+    private static Nca findProgram(Pfs0 nsp, Tickets tickets, Keys keys, Nca.TitleKeys tk, String what) throws IOException {
         IOException first = null;
         for (Pfs0.Entry e : nsp.entries) {
             if (!e.name.endsWith(".nca") || e.name.endsWith(".cnmt.nca")) continue;
             try {
                 Nca n = new Nca(nsp.open(e), keys, tk);
                 if (n.contentType == Nca.TYPE_PROGRAM) return n;
+            } catch (Nca.NoTitleKey ex) {
+                if (first == null) first = noTitleKey(ex.rightsId, tickets, what);
             } catch (ExtractException ex) {
                 if (first == null) first = ex;
             }
@@ -128,24 +131,62 @@ public final class Extractor {
         throw new ExtractException("The " + what + " NSP has no program content.");
     }
 
-    /** Common tickets: the (encrypted) title key by rights id. Personalized tickets cannot be used without the console's key. */
-    private static void readTickets(Pfs0 nsp, Map<String, byte[]> out) throws IOException {
+    /** One NSP's tickets: the usable title keys, and what was wrong with the rest (for the error message). */
+    private static final class Tickets {
+        final Map<String, byte[]> keys = new HashMap<>(); // common tickets: encrypted title key by rights id
+        final Set<String> personalized = new HashSet<>(); // rights ids whose ticket is tied to the console it came from
+        int count;      // .tik entries in the NSP
+        int unreadable; // .tik entries with an unexpected size or signature type
+    }
+
+    /** Personalized tickets cannot be used: their title key is RSA-wrapped with the dumping console's own key. */
+    private static Tickets readTickets(Pfs0 nsp) throws IOException {
+        Tickets out = new Tickets();
         for (Pfs0.Entry e : nsp.entries) {
-            if (!e.name.endsWith(".tik") || e.size < 0x2C0 || e.size > 0x4000) continue;
+            if (!e.name.endsWith(".tik")) continue;
+            out.count++;
+            if (e.size < 0x2C0 || e.size > 0x4000) {
+                out.unreadable++;
+                continue;
+            }
             byte[] t = new byte[(int) e.size];
             nsp.open(e).readFully(0, t, 0, t.length);
             ByteBuffer b = ByteBuffer.wrap(t).order(ByteOrder.LITTLE_ENDIAN);
             int sig = b.getInt(0);
             int sigSize = (sig == 0x10000 || sig == 0x10003) ? 0x200 : (sig == 0x10001 || sig == 0x10004) ? 0x100
                     : (sig == 0x10002 || sig == 0x10005) ? 0x3C : -1;
-            if (sigSize < 0) continue;
             int body = (4 + sigSize + 0x3F) & ~0x3F;
-            if (body + 0x170 > t.length) continue;
-            if ((t[body + 0x141] & 0xff) != 0) continue; // personalized (RSA-wrapped) key
+            if (sigSize < 0 || body + 0x170 > t.length) {
+                out.unreadable++;
+                continue;
+            }
+            String rid = Keys.hex(t, body + 0x160, 16);
+            if ((t[body + 0x141] & 0xff) != 0) {
+                out.personalized.add(rid);
+                continue;
+            }
             byte[] key = new byte[16];
             System.arraycopy(t, body + 0x40, key, 0, 16);
-            out.put(Keys.hex(t, body + 0x160, 16), key);
+            out.keys.put(rid, key);
         }
+        return out;
+    }
+
+    /** Says which NSP lacks the title key, why its ticket did not supply it, and how to get one that does. */
+    private static ExtractException noTitleKey(String rid, Tickets t, String what) {
+        String why;
+        if (t.personalized.contains(rid))
+            why = "its ticket is personalized (tied to the console it was dumped from), so it cannot be used on another device";
+        else if (t.count == 0)
+            why = "it contains no ticket (.tik file); it was probably dumped as a ticket-less NSP";
+        else if (t.unreadable > 0)
+            why = "its ticket could not be read; the NSP may be damaged or not a standard dump";
+        else
+            why = "its ticket is for a different title, so this NSP is probably not the Engage " + what;
+        String titleId = rid.substring(0, 16).toUpperCase(java.util.Locale.ROOT);
+        return new ExtractException("The " + what + " NSP cannot be decrypted (title " + titleId + "): " + why
+                + ", and your title.keys has no key for rights id " + rid + ".\n\nTo fix it, dump the " + what + " again with nxdumptool with \"Remove console specific data\" turned on and \"Generate ticket-less dump\" "
+                + "turned off, or also select the title.keys file that Lockpick_RCM dumps from the console that owns the game.");
     }
 
     private static void copy(Source from, File to, long size, Progress p, String stage) throws IOException {

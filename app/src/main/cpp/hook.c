@@ -18,6 +18,8 @@ static struct {
     const char *name;
     HostFn fn;
     int installed;
+    uint64_t def;  /* hooks_install: the definition to patch (the last module in load order that defines the name) */
+    int ndefs;     /* how many modules define it */
 } g_hooks[MAX_HOOKS];
 static int g_nhooks;
 
@@ -108,17 +110,17 @@ struct FindCtx {
     int modules_with_hits;
 };
 
+/* Records each definition; the last one in load order wins. rtld binds an import to the FIRST module that exports the
+ * name, so a mod placed before sdk (the touch mod's subsdk8 exports nn::hid::GetNpadStates & co.) interposes on the
+ * game's calls and forwards to the SDK's own function. The host hook belongs on that SDK definition: patching the
+ * first one would replace the mod's wrapper and the mod would never run. */
 static int on_symbol(const char *name, uint64_t addr, uint64_t size, void *user) {
-    struct FindCtx *f = user;
+    (void)user;
+    (void)size;
     for (int i = 0; i < g_nhooks; i++) {
         if (g_hooks[i].installed || g_hooks[i].name[0] != name[0] || strcmp(g_hooks[i].name, name) != 0) continue;
-        if (!patch_hook(addr, (unsigned)i, f->isl, f->nisl)) {
-            som_log("hook: no stub space for %s", name);
-            return 0;
-        }
-        g_hooks[i].installed = 1;
-        f->found++;
-        som_trace("hook: %s at 0x%llx (size 0x%llx)", name, (unsigned long long)addr, (unsigned long long)size);
+        g_hooks[i].def = addr;
+        g_hooks[i].ndefs++;
         break;
     }
     return 0;
@@ -249,11 +251,24 @@ int hooks_install(const NsoModule *mods, int nmods, Island *isl, int nisl) {
     struct FindCtx f = {isl, nisl, 0, 0};
     for (int i = 0; i < nmods; i++) nso_for_each_symbol(&mods[i], on_symbol, &f);
     int missing = 0;
-    for (int i = 0; i < g_nhooks; i++)
-        if (!g_hooks[i].installed) {
+    for (int i = 0; i < g_nhooks; i++) {
+        if (g_hooks[i].installed) continue;
+        if (!g_hooks[i].ndefs) {
             som_log("hook: symbol not found: %s", g_hooks[i].name);
             missing++;
+            continue;
         }
+        if (!patch_hook(g_hooks[i].def, (unsigned)i, isl, nisl)) {
+            som_log("hook: no stub space for %s", g_hooks[i].name);
+            continue;
+        }
+        g_hooks[i].installed = 1;
+        f.found++;
+        if (g_hooks[i].ndefs > 1)
+            som_log("hook: %s is defined by %d modules: hooked the last (0x%llx), earlier ones interpose", g_hooks[i].name,
+                    g_hooks[i].ndefs, (unsigned long long)g_hooks[i].def);
+        som_trace("hook: %s at 0x%llx", g_hooks[i].name, (unsigned long long)g_hooks[i].def);
+    }
     som_log("hooks: %d installed, %d symbols not found", f.found, missing);
     return f.found;
 }

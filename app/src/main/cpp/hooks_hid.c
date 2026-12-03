@@ -202,10 +202,27 @@ void som_hid_touch(int64_t finger, float nx, float ny, int phase /* 0 down, 1 mo
     }
     s->count = n;
     g_touch_last_ns = now_ns;
-    if (phase == 2) memset(p, 0, sizeof *p); /* the End sample above still carries the finger */
+    if (phase == 2) {
+        memset(p, 0, sizeof *p); /* the End sample above still carries the finger */
+        /* then a sample without it, as the console's hid does: the newest state must stop listing a lifted finger, or a
+         * reader that looks at the latest sample only (the touch mod) sees it held forever and no tap ever completes */
+        TouchSample *e = &g_tring[g_tseq % TOUCH_RING];
+        memset(e, 0, sizeof *e);
+        e->sampling = ++g_tseq;
+        for (int i = 0; i < TOUCH_MAX; i++) {
+            if (g_tlive[i].reserved != 1) continue;
+            TouchPoint q = g_tlive[i];
+            q.delta_ns = 0;
+            q.attributes = 0;
+            q.reserved = 0;
+            e->t[e->count++] = q;
+        }
+    }
+    int lx = x < 0 ? 0 : x > 1279 ? 1279 : x, ly = y < 0 ? 0 : y > 719 ? 719 : y;
     pthread_mutex_unlock(&g_lock);
-    som_log("touch: finger %lld phase %d -> (%d,%d) fingers=%d polled=%d", (long long)finger, phase, p->x, p->y, n,
-            g_touch_polls);
+    if (phase != 1) /* down/up only: a log line per motion event costs frame time (log spam was a hitch cause) */
+        som_log("touch: finger %lld %s (%d,%d) fingers=%d polled=%d", (long long)finger, phase ? "up" : "down", lx, ly,
+                n, g_touch_polls);
 }
 
 static void hid_touch_init(GuestCtx *c) {
@@ -214,8 +231,10 @@ static void hid_touch_init(GuestCtx *c) {
     som_log("hid: InitializeTouchScreen called by the game");
 }
 
-static void hid_touch_states(GuestCtx *c) {
-    TouchSample *out = arg_p(c, 0);
+/* GetTouchScreenStates<N>: the SDK has one instantiation per N (the game uses 16, the touch mod also 1). A
+ * TouchScreenState<N> is the 16-byte header plus N touches, so the stride differs per N. */
+static void touch_states(GuestCtx *c, int touches) {
+    uint8_t *out = arg_p(c, 0);
     int max = (int)arg_x(c, 1);
     if (++g_touch_polls == 1 || g_touch_polls - g_touch_polls_log >= 600) {
         g_touch_polls_log = g_touch_polls;
@@ -225,18 +244,25 @@ static void hid_touch_states(GuestCtx *c) {
         ret_x(c, 0);
         return;
     }
+    const size_t stride = 16 + sizeof(TouchPoint) * (size_t)touches;
     pthread_mutex_lock(&g_lock);
     int n = 0;
     int64_t have = g_tseq < TOUCH_RING ? g_tseq : TOUCH_RING;
-    for (int64_t k = 0; k < have && n < max; k++) out[n++] = g_tring[(g_tseq - 1 - k) % TOUCH_RING];
+    for (int64_t k = 0; k < have && n < max; k++, n++) {
+        TouchSample s = g_tring[(g_tseq - 1 - k) % TOUCH_RING];
+        if (s.count > touches) s.count = touches;
+        memcpy(out + stride * (size_t)n, &s, stride);
+    }
     if (!n) { /* nothing ever touched: one empty sample so the caller sees a live device */
-        memset(out, 0, sizeof *out);
-        out[0].sampling = 0;
+        memset(out, 0, stride);
         n = 1;
     }
     pthread_mutex_unlock(&g_lock);
     ret_x(c, (uint64_t)n);
 }
+
+static void hid_touch_states(GuestCtx *c) { touch_states(c, TOUCH_MAX); }
+static void hid_touch_states1(GuestCtx *c) { touch_states(c, 1); }
 
 static void hid_gesture_init(GuestCtx *c) {
     (void)c;
@@ -467,6 +493,7 @@ void hooks_hid_register(void) {
     hook_register("_ZN2nn3hid21ShowControllerSupportEPNS0_27ControllerSupportResultInfoERKNS0_20ControllerSupportArgE", hid_controller_support);
     hook_register("_ZN2nn3hid21InitializeTouchScreenEv", hid_touch_init);
     hook_register("_ZN2nn3hid20GetTouchScreenStatesILm16EEEiPNS0_16TouchScreenStateIXT_EEEi", hid_touch_states);
+    hook_register("_ZN2nn3hid20GetTouchScreenStatesILm1EEEiPNS0_16TouchScreenStateIXT_EEEi", hid_touch_states1);
     hook_register("_ZN2nn3hid17InitializeGestureEv", hid_gesture_init);
     hook_register("_ZN2nn3hid16GetGestureStatesEPNS0_12GestureStateEi", hid_ret_zero);
     hook_register("_ZN2nn3hid15InitializeMouseEv", hid_noop);

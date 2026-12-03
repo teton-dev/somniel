@@ -334,6 +334,10 @@ final class TouchControls extends View {
             releaseAll();
             return true;
         }
+        // a gesture that starts away from every control is the game's: declining its first finger hands the whole
+        // gesture to the SDL surface below (the touch screen controls tap menus, tiles and units through it); fingers
+        // that land on a control later are split off to this view by the parent
+        if (act == MotionEvent.ACTION_DOWN && !claims(e.getX(), e.getY())) return false;
         boolean up = act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_POINTER_UP;
         // a new finger near a stick's home takes that stick (relative: the base moves to where it landed)
         if (act == MotionEvent.ACTION_DOWN || act == MotionEvent.ACTION_POINTER_DOWN) {
@@ -434,6 +438,16 @@ final class TouchControls extends View {
 
     private boolean onDpad(float px, float py) {
         return showDpad && Math.hypot(px - dpadX, py - dpadY) <= dpadR * 1.5f;
+    }
+
+    /** Does a finger landing here belong to a control: a button, the D-pad, or a stick's grab area? */
+    private boolean claims(float px, float py) {
+        if (onButton(px, py) || onDpad(px, py)) return true;
+        for (int i = showLeftStick ? 0 : 1; i < 2; i++) {
+            float dx = px - homeX[i], dy = py - homeY[i], reach = stickR[i] * 1.6f;
+            if (dx * dx + dy * dy <= reach * reach) return true;
+        }
+        return false;
     }
 
     private boolean onButton(float px, float py) {

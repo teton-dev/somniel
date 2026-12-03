@@ -33,6 +33,16 @@ final class Nca {
     /** titleKeyFor is asked for the (encrypted) title key of the rights id; may return null. */
     interface TitleKeys { byte[] encryptedKey(String rightsIdHex); }
 
+    /** Neither a ticket nor title.keys gave the title key. Extractor rewords it with what it knows of the NSP's tickets. */
+    static final class NoTitleKey extends ExtractException {
+        final String rightsId;
+
+        NoTitleKey(String rightsId) {
+            super("No title key for rights id " + rightsId + ": the NSP has no usable ticket and your title.keys has no entry for it.");
+            this.rightsId = rightsId;
+        }
+    }
+
     Nca(Source src, Keys keys, TitleKeys titleKeys) throws IOException {
         this.src = src;
         byte[] raw = new byte[0xC00];
@@ -58,8 +68,7 @@ final class Nca {
         if (hasRights) {
             String rid = Keys.hex(rightsId, 0, 16);
             byte[] enc = titleKeys.encryptedKey(rid);
-            if (enc == null) throw new ExtractException("No title key for rights id " + rid
-                    + ": the NSP has no usable ticket and your title.keys has no entry for it.");
+            if (enc == null) throw new NoTitleKey(rid);
             ctrKey = Crypto.ecbDecrypt(keys.need(String.format("titlekek_%02x", keyGen)), Arrays.copyOf(enc, 16));
         } else {
             String name = keyIndex == 0 ? "key_area_key_application_" : keyIndex == 1 ? "key_area_key_ocean_" : "key_area_key_system_";

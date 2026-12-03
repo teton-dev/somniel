@@ -17,6 +17,17 @@ licence; all of these licences are compatible with GPL-3.0.
 
 Somniel and the companion are not affiliated with or endorsed by the Eden project.
 
+## Touch screen controls (Engage Touch Mod)
+
+`app/src/main/assets/engagetouch/subsdk8` is the Engage Touch Mod for Fire Emblem Engage 2.0.0, **modified**: it is
+built from the mod's source (`third_party/engagetouch/src`) with Somniel's changes, which add Fire Emblem Heroes-style
+unit control (tap a unit then a tile to move it, drag a unit to move it, drag over an enemy for the combat forecast) and
+make Tap To Move default to Instant. `third_party/engagetouch/somniel-changes.patch` lists every change. It is licensed
+under the Creative Commons Attribution 4.0 International licence (CC BY 4.0,
+<https://creativecommons.org/licenses/by/4.0/>), and it is credited without an author name, as it was supplied. Somniel
+loads it as the game's `subsdk8`; the sidebar's *Touch screen controls* toggle decides whether it is loaded. Version,
+checksum and build steps: `third_party/engagetouch/VERSION.txt`.
+
 ## libxlate.so (shader translator)
 
 `app/src/main/jniLibs/arm64-v8a/libxlate.so` is a prebuilt NativeAOT build (linux-bionic-arm64) of the shader

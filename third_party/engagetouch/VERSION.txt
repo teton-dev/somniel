@@ -1,0 +1,28 @@
+Engage Touch Mod (touch screen controls for Fire Emblem Engage 2.0.0), modified by Somniel.
+file:     app/src/main/assets/engagetouch/subsdk8 (NSO, 133584 bytes)
+sha256:   5c757ccfe327f4af14c299581f316df97ea3adb514a40c6185655d18ec2d1155
+source:   third_party/engagetouch/src = the mod's published source at commit 56e6847 with Somniel's changes applied;
+          somniel-changes.patch is the full diff against that commit (build.sh is new). Build: bash build.sh ../build/subsdk8
+          (needs the pip ziglang package: clang + lld); the output is byte-identical to the bundled file.
+changes:  Fire Emblem Heroes-style unit control (screens.h feh_*, touch.h t_cam 9, main.c frame hook): one tap on your
+          unit picks it, a tap on a tile then moves it there; a tap on another of your units switches to it; a drag from
+          your unit moves it to where the finger lifts (lifting back on the unit drops the pick); a drag over an enemy in
+          reach opens the combat forecast, and dragging off it again (past a 0.35-tile grace margin, measured on screen)
+          cancels the forecast and the drag goes on. While dragging, the cursor only follows the finger once the finger
+          itself has moved 10 px (720p), so a finger held near the edge no longer chases the scrolling map. A tap on a unit that
+          has already acted only moves the cursor there (A on it would open the map menu); a drag from it moves the camera. Battle map camera (touch.h, map.h pan_*): a drag
+          that doesn't start on a unit pans the camera 1:1 with the finger (an offset on the camera's target, added in
+          MapCamera.SetPositionImpl during MapCursor.CommitCameraPosition; the cursor stays put; the offset ends when the
+          cursor moves to another tile), two fingers pinch (the tilt / zoom the right stick's y drives) and twist (m_Rotate.y
+          written directly, within the game's own limit). Replaces the old vertical-drag tilt / horizontal-drag turn steps.
+          Touches are read with GetTouchScreenStates<16> (every finger, tracked by finger id). Tap To Move now defaults to Instant (core.h, opts.h reset). TM_LOG build flag
+          for the [engagetouch] log lines without the debug build.
+earlier:  until 2026-12-02 the unmodified subsdk8 from engagetouchmod_standalone.zip (dated 2026-11-21) was bundled,
+          sha256 d91993fca5783f32b1993424a90075ef06b1fa466e5fd22dcca6be4cda9f1ff7 (its Cobalt release is identical).
+licence:  CC BY 4.0, https://creativecommons.org/licenses/by/4.0/ (credited without an author name, as supplied).
+used by:  app/src/main/cpp/spike.c (builtin_module: loaded as subsdk8 unless the SD layout has one or
+          <data>/engagetouch_off exists), app/src/main/java/dev/teton/somniel/TouchMod.java (install, toggle).
+how it works: it exports nn::hid's GetNpadStates/GetNpadState/GetTouchScreenStates<16>, so rtld binds the game to it
+          (subsdk8 is searched before sdk) and it forwards to the SDK's own functions, which Somniel hooks (hook.c hooks
+          the LAST definition of a name for this reason). It patches game code itself through svcMapProcessMemory
+          (svc.c), and its settings page is added to the game's Settings (saved to sd/engagetouch/settings.txt).

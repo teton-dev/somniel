@@ -142,6 +142,7 @@ public class SomnielActivity extends SDLActivity {
         StartupCrash.install(this); // first: a Java exception from here on, or the last run's tombstone, goes to Downloads
         final String saveMsg = SaveImporter.apply(this); // a save import waiting for this restart: before the game runs
         DualScreen.installBundled(this); // second-display devices: the bundled companion package, before the game boots
+        TouchMod.install(this); // the built-in touch controls module (subsdk8), before the game boots
         super.onCreate(savedInstanceState);
         goImmersive();
         showSplash(); // first, so the setup dialog, sidebar and notices all draw above it

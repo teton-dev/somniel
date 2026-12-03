@@ -1,11 +1,13 @@
 #include "guest.h"
 
 #include <assert.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 _Static_assert(offsetof(GuestCtx, x) == CTX_X, "CTX_X");
@@ -154,6 +156,116 @@ void guest_region_clear(uint64_t base) {
 
 int alias_run(uint64_t addr, uint64_t *base, uint64_t *size, int *mapped);
 
+/* ---- host mappings inside the guest's address space ----
+ * Somniel shares one address space with Android: ART's heap, the app's libraries and everything else the host maps
+ * can sit in the guest's range (below AS_END). A gap between guest regions is only free where the host has nothing:
+ * guest code that picks an address from QueryMemory (libnx/exlaunch-style ASLR picks in Cobalt and the touch mod)
+ * and then maps there would otherwise replace host memory. The host ranges come from /proc/self/maps, merged and
+ * cached; a stale cache is caught at map time (MapProcessMemory maps with MAP_FIXED_NOREPLACE). */
+/* 1 s: a stale view only matters to guest code picking a free address, and the map itself refuses a taken one
+ * (MAP_FIXED_NOREPLACE, then guest_host_maps_changed); validity checks treat free and host-owned alike (unreadable).
+ * Inside the guest's range the host mostly has ART's heap: new host mappings there are rare. Somniel's own views at
+ * guest-chosen addresses are guest regions, so they never depend on this cache. (Measured on the RP6: ~1 ms per
+ * refresh; at 100 ms the mod's per-frame QueryMemory checks made ~5 refreshes a second in play.) */
+#define HOSTMAP_TTL_NS 1000000000ll
+typedef struct { uint64_t lo, hi; } HostRange;
+static HostRange *g_host;
+static int g_nhost, g_host_cap;
+static int64_t g_host_ns = -HOSTMAP_TTL_NS;
+static pthread_mutex_t g_host_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int64_t mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
+}
+
+static void host_add(uint64_t lo, uint64_t hi) {
+    if (lo >= AS_END) return;
+    if (hi > AS_END) hi = AS_END;
+    if (g_nhost && lo <= g_host[g_nhost - 1].hi) { /* maps is sorted: merge touching ranges */
+        if (hi > g_host[g_nhost - 1].hi) g_host[g_nhost - 1].hi = hi;
+        return;
+    }
+    if (g_nhost == g_host_cap) {
+        int cap = g_host_cap ? g_host_cap * 2 : 1024;
+        HostRange *n = realloc(g_host, (size_t)cap * sizeof *n);
+        if (!n) return; /* keep what we have: MAP_FIXED_NOREPLACE still guards the mapping itself */
+        g_host = n;
+        g_host_cap = cap;
+    }
+    g_host[g_nhost++] = (HostRange){lo, hi};
+}
+
+void guest_host_maps_changed(void) {
+    pthread_mutex_lock(&g_host_lock);
+    g_host_ns = mono_ns() - HOSTMAP_TTL_NS;
+    pthread_mutex_unlock(&g_host_lock);
+}
+
+/* Caller holds g_host_lock. */
+static void host_refresh(void) {
+    int64_t now = mono_ns();
+    if (now - g_host_ns < HOSTMAP_TTL_NS) return;
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    g_nhost = 0;
+    char buf[16384], line[512];
+    size_t ll = 0;
+    ssize_t r;
+    while ((r = read(fd, buf, sizeof buf)) > 0) {
+        for (ssize_t i = 0; i < r; i++) {
+            if (buf[i] != '\n') {
+                if (ll < sizeof line - 1) line[ll++] = buf[i];
+                continue;
+            }
+            line[ll] = 0;
+            ll = 0;
+            char *e;
+            uint64_t lo = strtoull(line, &e, 16);
+            if (*e != '-') continue;
+            uint64_t hi = strtoull(e + 1, NULL, 16);
+            if (lo >= AS_END) goto done; /* sorted: nothing further is in the guest's range */
+            host_add(lo, hi);
+        }
+    }
+done:
+    close(fd);
+    g_host_ns = now;
+}
+
+/* Narrows a free guest gap [*lo, *hi) that contains addr to its host-free part; returns 1 when addr itself is in a
+ * host mapping ([*lo, *hi) is then that mapping, clipped to the gap). */
+static int host_clip(uint64_t addr, uint64_t *lo, uint64_t *hi) {
+    pthread_mutex_lock(&g_host_lock);
+    host_refresh();
+    int a = 0, b = g_nhost; /* first range whose hi > addr */
+    while (a < b) {
+        int m = (a + b) / 2;
+        if (g_host[m].hi <= addr) a = m + 1;
+        else b = m;
+    }
+    int taken = 0;
+    if (a < g_nhost && g_host[a].lo <= addr) {
+        if (g_host[a].lo > *lo) *lo = g_host[a].lo;
+        if (g_host[a].hi < *hi) *hi = g_host[a].hi;
+        taken = 1;
+    } else {
+        if (a > 0 && g_host[a - 1].hi > *lo) *lo = g_host[a - 1].hi;
+        if (a < g_nhost && g_host[a].lo < *hi) *hi = g_host[a].lo;
+    }
+    pthread_mutex_unlock(&g_host_lock);
+    return taken;
+}
+
+static void gap_info(uint64_t addr, uint64_t lo, uint64_t hi, MemInfo *out) {
+    int taken = host_clip(addr, &lo, &hi);
+    memset(out, 0, sizeof *out);
+    out->base = lo;
+    out->size = hi - lo;
+    out->type = taken ? 0x10 : MT_FREE; /* 0x10 Inaccessible: the host's, never to be mapped over */
+}
+
 void guest_query(uint64_t addr, MemInfo *out) {
     uint64_t ab, as;
     int am;
@@ -173,16 +285,12 @@ void guest_query(uint64_t addr, MemInfo *out) {
         return;
     }
     pthread_mutex_lock(&g_region_lock);
-    uint64_t gap_start = 0;
-    memset(out, 0, sizeof *out);
+    uint64_t gap_start = 0, gap_end = 0;
     for (int i = 0; i < g_nregions; i++) {
         const MemInfo *r = &g_regions[i];
         if (addr < r->base) {
-            out->base = gap_start;
-            out->size = r->base - gap_start;
-            out->type = MT_FREE;
-            pthread_mutex_unlock(&g_region_lock);
-            return;
+            gap_end = r->base;
+            break;
         }
         if (addr < r->base + r->size) {
             *out = *r;
@@ -191,10 +299,9 @@ void guest_query(uint64_t addr, MemInfo *out) {
         }
         gap_start = r->base + r->size;
     }
-    out->base = gap_start;
-    out->size = (AS_END > gap_start ? AS_END : addr + 1) - gap_start;
-    out->type = MT_FREE;
+    if (!gap_end) gap_end = AS_END > gap_start ? AS_END : addr + 1;
     pthread_mutex_unlock(&g_region_lock);
+    gap_info(addr, gap_start, gap_end, out); /* outside the region lock: it may read /proc/self/maps */
 }
 
 

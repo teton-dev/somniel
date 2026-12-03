@@ -32,7 +32,9 @@ extern uint64_t som_gfx_presents;
 static bool g_spike_mode; /* draw a dark screen while the guest runs */
 
 #define FRAMES_IN_FLIGHT 2
-#define MAX_IMAGES 8
+/* Swapchain images. Android's loader creates more than minImageCount asks for (adds the window's undequeued
+ * buffers): more than 8 on a Dimensity 920 / Mali-G68 (issue #12). Requests stay at half this. */
+#define MAX_IMAGES 16
 
 typedef struct Gfx {
     SDL_Window *window;
@@ -112,7 +114,7 @@ static bool create_swapchain(Gfx *g) {
 
     uint32_t want = caps.minImageCount + 1;
     if (caps.maxImageCount && want > caps.maxImageCount) want = caps.maxImageCount;
-    if (want > MAX_IMAGES) want = MAX_IMAGES;
+    if (want > MAX_IMAGES / 2) want = MAX_IMAGES / 2; /* the loader adds buffers on top: see MAX_IMAGES */
 
     VkCompositeAlphaFlagBitsKHR alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     if (!(caps.supportedCompositeAlpha & alpha)) alpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
@@ -144,8 +146,21 @@ static bool create_swapchain(Gfx *g) {
 
     g->format = chosen.format;
     g->extent = ext;
-    g->image_count = MAX_IMAGES;
-    vkGetSwapchainImagesKHR(g->dev, g->swapchain, &g->image_count, g->images);
+    /* All images or none: with VK_INCOMPLETE the acquire can still return an index past the ones stored, and a
+     * garbage VkImage crashes inside the driver (issue #12: SIGSEGV in vkCmdPipelineBarrier on the first frame). */
+    uint32_t n = 0;
+    vkGetSwapchainImagesKHR(g->dev, g->swapchain, &n, NULL);
+    if (n > MAX_IMAGES) {
+        som_log("swapchain has %u images, more than %d", n, MAX_IMAGES);
+        destroy_swapchain(g);
+        return false;
+    }
+    g->image_count = n;
+    if (!vk_ok(vkGetSwapchainImagesKHR(g->dev, g->swapchain, &g->image_count, g->images), "swapchain images")) {
+        g->image_count = 0;
+        destroy_swapchain(g);
+        return false;
+    }
 
     VkSemaphoreCreateInfo si = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     for (uint32_t i = 0; i < g->image_count; i++)

@@ -83,6 +83,25 @@ static void cobalt_emulator_patch(const NsoModule *mods, int nmods) {
     }
 }
 
+/* Modules Somniel ships itself, used only where neither the SD layout nor the game provides that module, so a mod the
+ * user installed by hand always wins and nothing loads twice. subsdk8 = Engage Touch Mod (third_party/engagetouch):
+ * SomnielActivity copies it from the APK to <data>/engagetouch/subsdk8; the sidebar's toggle writes
+ * <data>/engagetouch_off. It needs no Cobalt: it exports nn::hid's pad and touch getters, rtld binds the game to them
+ * (subsdk8 comes before sdk), and it finds and hooks the game's code itself. */
+static int builtin_module(const char *name, char *path, size_t n, uint32_t *sz) {
+    if (strcmp(name, "subsdk8") != 0) return 0;
+    char off[600];
+    snprintf(off, sizeof off, "%s/engagetouch_off", som_data_dir());
+    if (access(off, F_OK) == 0) {
+        som_log("spike: built-in touch controls (subsdk8) are off in the sidebar");
+        return 0;
+    }
+    snprintf(path, n, "%s/engagetouch/subsdk8", som_data_dir());
+    if (nso_peek_size(path, sz) != 0) return 0;
+    som_log("spike: subsdk8 is the built-in Engage Touch Mod");
+    return 1;
+}
+
 int spike_start(const char *exefs) {
     static const char *const kOrder[] = {"rtld",    "main",    "subsdk0", "subsdk1", "subsdk2", "subsdk3",
                                          "subsdk4", "subsdk5", "subsdk6", "subsdk7", "subsdk8", "subsdk9",
@@ -114,7 +133,7 @@ int spike_start(const char *exefs) {
             som_log("spike: %s comes from the SD layout (atmosphere exefs override)", kOrder[i]);
         } else {
             snprintf(path, sizeof path, "%s/%s", exefs, kOrder[i]);
-            if (nso_peek_size(path, &sz) != 0) continue;
+            if (nso_peek_size(path, &sz) != 0 && !builtin_module(kOrder[i], path, sizeof path, &sz)) continue;
         }
         if (nso_load(path, kOrder[i], base, &mods[nmods]) != 0) return -1;
         exefs_patches_apply(&mods[nmods]); /* IPS patches (exefs_patches.c): before svc/tpidr rewriting and hooks */

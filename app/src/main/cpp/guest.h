@@ -59,6 +59,7 @@ void guest_region_set(uint64_t base, uint64_t size, uint32_t type, uint32_t perm
 extern volatile uint64_t g_map_epoch;
 static inline void guest_map_bump(void) { __atomic_fetch_add(&g_map_epoch, 1, __ATOMIC_RELEASE); }
 void guest_query(uint64_t addr, MemInfo *out);
+void guest_host_maps_changed(void); /* a guest-chosen address turned out to be the host's: re-read the host map */
 
 /* address-space layout reported to the guest through svc GetInfo */
 /* The guest window starts at Horizon's 0x8000000 whenever that range is free (always on the Adreno devices, where this
