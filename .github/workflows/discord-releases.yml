@@ -14,6 +14,16 @@ on:
         required: true
         default: false
         type: boolean
+      notify:
+        description: 'Ping this project role on a manual announcement (automatic releases always ping)'
+        required: false
+        default: false
+        type: boolean
+      validate_only:
+        description: 'Check webhook and release formatting without posting'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -111,12 +121,16 @@ jobs:
               return body.strip() or 'No patch notes were provided for this release.'
           
           
-          def payloads(release, repo):
+          ROLE_IDS = {'somniel': '1578149886262517902', 'exaltds': '1578149887437185128',
+                      'emblemds': '1578149887437185128', 'cerulean': '1578149888775032872'}
+          
+          
+          def payloads(release, repo, notify=False):
               if release.get('draft'):
                   raise DeliveryError('Draft releases are not announced.')
               tag = str(release['tag_name']).replace('\n', ' ').replace('\r', ' ')[:180]
               project = repo.split('/')[-1]
-              display = {'somniel': 'Somniel', 'cerulean': 'Cerulean', 'exaltds': 'ExaltDS'}.get(project.lower(), project)
+              display = {'somniel': 'Somniel', 'cerulean': 'Cerulean', 'exaltds': 'EmblemDS', 'emblemds': 'EmblemDS'}.get(project.lower(), project)
               link = release['html_url']
               if not link.startswith('https://github.com/' + repo + '/releases/'):
                   raise DeliveryError('Release URL does not match repository.')
@@ -130,7 +144,7 @@ jobs:
               description = ('A new prerelease is available.' if release.get('prerelease') else 'A new release is available.')
               description += '\n[View release and downloads](' + link + ')\nPatch notes follow below.'
               embed = {'title': (display + ' — ' + tag)[:256], 'url': link,
-                       'description': description, 'color': {'Somniel': 5793266, 'ExaltDS': 10181046, 'Cerulean': 3447003}.get(display, 5793266),
+                       'description': description, 'color': {'Somniel': 5793266, 'EmblemDS': 10181046, 'Cerulean': 3447003}.get(display, 5793266),
                        'footer': {'text': repo + ' · release ' + str(release['id'])}}
               if release.get('published_at'):
                   embed['timestamp'] = release['published_at']
@@ -143,6 +157,12 @@ jobs:
                   if downloads:
                       embed['fields'] = [{'name': 'Downloads', 'value': downloads, 'inline': False}]
               result = [{'username': display + ' Releases', 'allowed_mentions': {'parse': []}, 'embeds': [embed]}]
+              if notify:
+                  role = ROLE_IDS.get(project.lower())
+                  if not role:
+                      raise DeliveryError('No notification role configured for this project.')
+                  result[0]['content'] = '<@&' + role + '> New ' + display + ' release.'
+                  result[0]['allowed_mentions'] = {'parse': [], 'roles': [role], 'users': [], 'replied_user': False}
               text = '# ' + tag + '\n' + plain_notes(release.get('body') or '')
               result.extend({'username': display + ' Releases', 'allowed_mentions': {'parse': []},
                              'content': part, 'flags': 4} for part in chunks(text))
@@ -161,7 +181,7 @@ jobs:
               with open(os.environ['GITHUB_EVENT_PATH'], encoding='utf-8') as f:
                   event = json.load(f)
               repo = os.environ['GITHUB_REPOSITORY']
-              if repo.lower() not in ('teton-dev/somniel', 'teton-dev/cerulean', 'teton-dev/exaltds'):
+              if repo.lower() not in ('teton-dev/somniel', 'teton-dev/cerulean', 'teton-dev/exaltds', 'teton-dev/emblemds'):
                   raise DeliveryError('This feed is restricted to the configured project repositories.')
               if os.environ['GITHUB_EVENT_NAME'] == 'release':
                   if event.get('action') != 'published':
@@ -176,7 +196,14 @@ jobs:
                   release = request_json('https://api.github.com/repos/' + repo + '/releases/' + suffix,
                                          github_token=os.environ.get('GH_TOKEN'))
               url = validate_webhook(os.environ.get('DISCORD_RELEASE_WEBHOOK', '').strip())
-              messages = payloads(release, repo)
+              notify = os.environ['GITHUB_EVENT_NAME'] == 'release' or str(event.get('inputs', {}).get('notify', '')).lower() == 'true'
+              messages = payloads(release, repo, notify=notify)
+              if str(event.get('inputs', {}).get('validate_only', '')).lower() == 'true':
+                  hook = request_json(url.split('?')[0])
+                  print('Validated webhook channel:', hook.get('channel_id'))
+                  print('Application-owned webhook:', bool(hook.get('application_id')))
+                  print('Validated release formatting:', len(messages), 'messages; notify=', notify)
+                  return
               for i, body in enumerate(messages, 1):
                   response = request_json(url, payload=body)
                   if not response.get('id'):
